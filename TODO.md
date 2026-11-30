@@ -16,6 +16,18 @@ Reference docs kept: `docs/INTRINSICS.md`, `docs/IR.md`.
   the root entry too for discoverability.
 - **`NewStruct` IR node** — construct struct values in the IR. Unblocks
   wombat.fable storage-buffer record writeback + `arrayLength` (central TODO #4).
+- **Structs in storage buffers** (general gap, found 2026-11-25 from
+  wombat.rendering's heap-managed storage buffers) — the inline-marker frontend
+  cannot declare a struct-typed storage array: `declare const Lamps: Storage<{
+  Position: V3f; Strength: number }[], "read">` fails with "unresolved identifier
+  'Lamps'", because `tsTypeToIR` (wombat.shader-vite `typeMapper`) maps only
+  scalars, vectors, matrices and arrays and returns `undefined` for an object
+  type. Needs: object type / interface → `Struct` IR type (with the struct
+  emitted into `Module.types`), member access on such values, and the
+  `NewStruct` node above. Today a struct-typed storage buffer can only be built
+  as hand-written IR (`parseShader` + an explicit `StorageBuffer` ValueDef), and
+  wombat.rendering constructs struct values with a `CallIntrinsic` named after
+  the struct as a stand-in for `NewStruct`.
 - **Intrinsic ergonomics** (low priority) — (a) a ships-with-package
   ambient-global types pattern so users don't `import { abs, max, … }` per file;
   (b) `.d.ts` gaps confirmed: the vec/mat constructors (`vec2..4`, `ivec*`,
