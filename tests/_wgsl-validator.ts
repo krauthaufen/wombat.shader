@@ -19,7 +19,8 @@ let devicePromise: Promise<GPUDevice> | null = null;
 function getDevice(): Promise<GPUDevice> {
   if (!devicePromise) {
     devicePromise = (async () => {
-      const adapter = await _navigator.gpu.requestAdapter();
+      // A machine without a GPU (CI) has a software adapter at best, which Dawn hands out only when asked for one.
+      const adapter = await _navigator.gpu.requestAdapter() ?? await _navigator.gpu.requestAdapter({ forceFallbackAdapter: true });
       if (!adapter) throw new Error("dawn.node: no GPU adapter — install Dawn deps");
       return await adapter.requestDevice();
     })();
