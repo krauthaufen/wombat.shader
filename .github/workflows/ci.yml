@@ -17,6 +17,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      # The WGSL validation tests ask Dawn for an adapter: Mesa's software Vulkan gives the runner one.
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck
