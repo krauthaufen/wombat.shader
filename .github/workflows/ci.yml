@@ -19,7 +19,8 @@ jobs:
           cache: npm
       # The WGSL validation tests ask Dawn for an adapter: Mesa's software Vulkan gives the runner one.
       - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
-      - run: npm ci
+      # One install script at a time: several workspaces patch the one typescript.js (ts-patch install), and one read it half written.
+      - run: npm ci --foreground-scripts
       - run: npm run build
       - run: npm run typecheck
       - run: npm test
