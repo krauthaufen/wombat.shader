@@ -182,6 +182,9 @@ export function emitWgsl(module: Module, entryName?: string): EmitResult {
   const pinnedSlots = new Set<number>();
   for (const v of module.values) {
     if (v.kind === "StorageBuffer" && v.keep === true) pinnedSlots.add(v.binding.slot);
+    // Uniforms and samplers a host pinned the same way (`keep`).
+    if (v.kind === "Sampler" && v.keep === true) pinnedSlots.add(v.binding.slot);
+    if (v.kind === "Uniform") for (const u of v.uniforms) if (u.keep === true && u.slot !== undefined) pinnedSlots.add(u.slot);
   }
   const slotCounter = { next: 0 };
   const nextAutoSlot = (): number => {
@@ -193,8 +196,8 @@ export function emitWgsl(module: Module, entryName?: string): EmitResult {
   }
   for (const v of module.values) {
     if (v.kind === "Sampler") {
-      const slot = nextAutoSlot();
-      emitSampler(ctx, v.name, 0, slot, v.type);
+      if (v.keep === true) emitSampler(ctx, v.name, v.binding.group, v.binding.slot, v.type);
+      else emitSampler(ctx, v.name, 0, nextAutoSlot(), v.type);
     }
   }
   for (const v of module.values) {
@@ -517,16 +520,19 @@ function emitUniformGroup(
       for (const u of group) ctx.out.line(`${safeName(u.name)}: ${typeStr(u.type)},`);
       ctx.out.dec();
       ctx.out.line("};");
-      const grp = autoGroup;
-      const slot = nextSlot();
+      // A pinned buffer (`keep`) sits where its declaration says.
+      const pin = group.find((u) => u.keep === true && u.slot !== undefined);
+      const grp = pin ? pin.group ?? 0 : autoGroup;
+      const slot = pin ? pin.slot! : nextSlot();
       ctx.out.line(`@group(${grp}) @binding(${slot}) var<uniform> ${safeName(buffer)}: ${structName};`);
       for (const u of group) {
         ctx.bindings.uniforms.push({ name: `${buffer}.${u.name}`, group: grp, slot, type: u.type });
       }
     } else {
       for (const u of group) {
-        const grp = autoGroup;
-        const slot = nextSlot();
+        const pinned = u.keep === true && u.slot !== undefined;
+        const grp = pinned ? u.group ?? 0 : autoGroup;
+        const slot = pinned ? u.slot! : nextSlot();
         ctx.out.line(`@group(${grp}) @binding(${slot}) var<uniform> ${safeName(u.name)}: ${typeStr(u.type)};`);
         ctx.bindings.uniforms.push({ name: u.name, group: grp, slot, type: u.type });
       }
@@ -977,6 +983,8 @@ export function expr(e: Expr): string {
         const rest = e.args.slice(1).map(expr);
         return `${e.op.emit.wgsl}(&${first}${rest.length ? ", " + rest.join(", ") : ""})`;
       }
+      // arrayLength takes a pointer to the runtime-sized array.
+      if (e.op.name === "arrayLength" && e.args.length === 1) return `arrayLength(&${expr(e.args[0]!)})`;
       // textureSize has no WGSL equivalent by that name: it lowers to
       // textureDimensions(texture) — texture only (post-legaliseTypes the
       // args are (view, sampler); drop the sampler, and any GLSL lod arg).

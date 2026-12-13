@@ -410,6 +410,13 @@ export interface UniformDecl {
   readonly slot?: number;
   /** GLSL UBO name; same name = same block. */
   readonly buffer?: string;
+  /**
+   * The host has committed to `group` / `slot` (see `StorageBuffer.keep`):
+   * the WGSL emitter puts the uniform (its block, when it has a `buffer`)
+   * there instead of handing out a slot, and `reduceUniforms` keeps it
+   * when nothing reads it. All members of a block say the same.
+   */
+  readonly keep?: boolean;
 }
 
 export type ValueDef =
@@ -448,12 +455,28 @@ export type ValueDef =
        * `reduceUniforms` drops them when no body reference survives.
        */
       readonly keep?: boolean;
+      /**
+       * `access` is the host's too (its bind group layout says so):
+       * `inferStorageAccess` leaves it as declared instead of deriving it
+       * from what the code does.
+       */
+      readonly fixedAccess?: boolean;
     }
   | {
       readonly kind: "Sampler";
       readonly binding: BindingPoint;
       readonly name: string;
       readonly type: Type;
+      /**
+       * The host has committed to `binding` (see `StorageBuffer.keep`): the
+       * WGSL emitter declares it at that group and slot, and
+       * `reduceUniforms` keeps it when nothing reads it. A kept binding of
+       * type `Sampler` is WGSL's own `sampler`, used next to a `Texture`
+       * binding (`textureSample(tex, smp, uv)`): `legaliseTypes` does not
+       * split it into sampler + view, and for GLSL folds it into the
+       * textures it samples.
+       */
+      readonly keep?: boolean;
       /** Shader-defined sampler state (from `sampler2d { filter …; addressU … }`).
        *  Names mirror FShade's Filter/WrapMode cases; the runtime maps them to a
        *  GPUSamplerDescriptor. Absent → default sampler. */

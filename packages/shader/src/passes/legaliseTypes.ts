@@ -17,6 +17,12 @@
 //       (texture, textureLod, …)        `Sampler` binding (`S`, original slot).
 //                                       Calls become `textureSample(S_view, S, uv)`.
 //
+//   glsl-only:
+//     - WGSL-shaped texture calls   → GLSL's: the sampler argument goes (the
+//       (texture, sampler, …) of        texture is the combined sampler), and
+//       separately declared             kept `Sampler`-typed bindings with it.
+//       textures and samplers           See `combineGlslSamplers`.
+//
 // Each rewrite preserves Expr.type (so emitters and downstream passes
 // see the same shape). The pass is pure (Module → Module).
 
@@ -43,6 +49,8 @@ export function legaliseTypes(module: Module, target: Target): Module {
   let working = module;
   if (target === "wgsl") {
     working = splitWgslSamplers(working);
+  } else {
+    working = combineGlslSamplers(working);
   }
 
   const exprFn = (e: Expr): Expr => {
@@ -100,7 +108,8 @@ function splitWgslSamplers(module: Module): Module {
   // Identify combined sampler names.
   const combined = new Set<string>();
   for (const v of module.values) {
-    if (v.kind === "Sampler" && v.type.kind === "Sampler") combined.add(v.name);
+    // (a kept one is WGSL's own `sampler`, with its textures declared next to it)
+    if (v.kind === "Sampler" && v.type.kind === "Sampler" && v.keep !== true) combined.add(v.name);
   }
   if (combined.size === 0) return module;
 
@@ -209,6 +218,150 @@ function splitWgslSamplers(module: Module): Module {
   });
 
   return { ...module, values: remappedValues };
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// GLSL: separately declared textures and samplers → combined samplers
+// ─────────────────────────────────────────────────────────────────────
+
+/**
+ * A module that declares textures and samplers apart, as WGSL does (the
+ * WGSL front end's: `Texture`-typed bindings, kept `Sampler`-typed ones,
+ * calls shaped `textureSample(t, s, uv)`), in GLSL's terms. A GLSL
+ * sampler is the texture; `textureSamplerPairs` tells a host which WGSL
+ * sampler each texture is used with, to set the unit's sampling state from.
+ *
+ *   textureSample*(t, s, …)        → texture / textureLod / textureGrad (t, …)
+ *   textureSampleCompare(t, s, c, ref) → texture(t, vecN(c, ref))
+ *   textureLoad(t, c, level)       → texelFetch(t, ivecN(c), int(level))
+ *   textureDimensions(t[, level])  → uvecN(textureSize(t, level))
+ *   a depth texture's value        → `.x` of GLSL's vec4
+ *
+ * What GLSL ES 3.00 cannot say is refused by name: a texture used with
+ * two samplers, multisampled and arrayed textures.
+ */
+function combineGlslSamplers(module: Module): Module {
+  const textures = new Map<string, Extract<Type, { kind: "Texture" }>>();
+  const samplers = new Set<string>();
+  for (const v of module.values) {
+    if (v.kind !== "Sampler") continue;
+    if (v.type.kind === "Texture") textures.set(v.name, v.type);
+    else if (v.type.kind === "Sampler" && v.keep === true) samplers.add(v.name);
+  }
+  if (textures.size === 0 && samplers.size === 0) return module;
+
+  const Tint: Type = { kind: "Int", signed: true, width: 32 };
+  const Tfloat: Type = { kind: "Float", width: 32 };
+  const vec = (element: Type, dim: number): Type => dim === 1 ? element : { kind: "Vector", element, dim: dim as 2 | 3 | 4 };
+  const dimOf = (t: Type): number => t.kind === "Vector" ? t.dim : 1;
+  const signed = (e: Expr): Expr => {
+    const s = e.type.kind === "Vector" ? e.type.element : e.type;
+    return s.kind === "Int" && s.signed ? e : { kind: "Convert", value: e, type: vec(Tint, dimOf(e.type)) };
+  };
+  const glslCall = (name: string, args: Expr[], type: Type): Expr => ({
+    kind: "CallIntrinsic",
+    op: { name, pure: true, samplerBinding: true, emit: { glsl: name, wgsl: name }, returnTypeOf: () => type },
+    args, type,
+  });
+  const pairs = new Map<string, string>();
+  /** Depth textures: compared (a shadow sampler) or read (a plain one)? */
+  const compared = new Map<string, boolean>();
+
+  const rewrite = (e: Expr): Expr => {
+    if (e.kind !== "CallIntrinsic" || !e.op.samplerBinding) return e;
+    const tex = e.args[0];
+    if (!tex || tex.type.kind !== "Texture" || tex.kind !== "ReadInput") return e;
+    const t = tex.type;
+    const name = e.op.emit.wgsl;
+    if (t.multisampled) throw new Error(`legaliseTypes: multisampled texture "${tex.name}" (${name}) is not supported on WebGL2 (GLSL ES 3.00)`);
+    if (t.arrayed) throw new Error(`legaliseTypes: array texture "${tex.name}" (${name}) is not supported by the GLSL lowering of WGSL-shaped texture calls`);
+    let rest = e.args.slice(1);
+    const smp = rest[0];
+    if (smp && smp.type.kind === "Sampler") {
+      const s = nameOfSamplerArg(smp) ?? "";
+      const had = pairs.get(tex.name);
+      if (had !== undefined && had !== s) {
+        throw new Error(`legaliseTypes: texture "${tex.name}" is used with two samplers ("${had}", "${s}"); a GLSL ES 3.00 sampler is one texture with one sampling state`);
+      }
+      pairs.set(tex.name, s);
+      rest = rest.slice(1);
+    }
+    const isCompare = name === "textureSampleCompare" || name === "textureSampleCompareLevel";
+    if (t.comparison) {
+      const had = compared.get(tex.name);
+      if (had !== undefined && had !== isCompare && name !== "textureDimensions") {
+        throw new Error(`legaliseTypes: depth texture "${tex.name}" is both compared and read; GLSL ES 3.00 needs one sampler type for it`);
+      }
+      if (name !== "textureDimensions") compared.set(tex.name, isCompare);
+    }
+    // GLSL gives a vec4 where WGSL gives a depth texture's one value
+    const depth = (call: Expr): Expr => t.comparison && e.type.kind === "Float"
+      ? { kind: "VecSwizzle", value: { ...call, type: vec(Tfloat, 4) } as Expr, comps: ["x"], type: e.type }
+      : call;
+    switch (name) {
+      case "textureDimensions": {
+        const dims = t.target === "3D" ? 3 : 2;
+        const level: Expr = rest[0] ? signed(rest[0]) : { kind: "Const", value: { kind: "Int", signed: true, value: 0 }, type: Tint };
+        return { kind: "Convert", value: glslCall("textureSize", [tex, level], vec(Tint, dims)), type: e.type };
+      }
+      case "textureLoad": {
+        const [coords, level] = rest;
+        if (!coords || !level) return e;
+        return depth(glslCall("texelFetch", [tex, signed(coords), signed(level)], e.type));
+      }
+      case "textureSampleCompare":
+      case "textureSampleCompareLevel": {
+        const [coords, ref] = rest;
+        if (!coords || !ref) return e;
+        const p: Expr = { kind: "NewVector", components: [coords, ref], type: vec(Tfloat, dimOf(coords.type) + 1) };
+        if (name === "textureSampleCompare") return glslCall("texture", [tex, p], e.type);
+        return glslCall("textureLod", [tex, p, { kind: "Const", value: { kind: "Float", value: 0 }, type: Tfloat }], e.type);
+      }
+      default:
+        if (e.op.emit.glsl === "") return e; // (the emitter names it in its error)
+        return depth({ ...e, args: [tex, ...rest] });
+    }
+  };
+
+  const bodies = module.values.map((v): ValueDef => {
+    if (v.kind === "Function") return { ...v, body: mapStmt(v.body, { expr: rewrite }) };
+    if (v.kind === "Entry") return { ...v, entry: { ...v.entry, body: mapStmt(v.entry.body, { expr: rewrite }) } };
+    return v;
+  });
+  const values: ValueDef[] = [];
+  for (const v of bodies) {
+    if (v.kind === "Sampler" && samplers.has(v.name)) continue;
+    // a depth texture nothing compares is an ordinary one to GLSL
+    if (v.kind === "Sampler" && v.type.kind === "Texture" && v.type.comparison && compared.get(v.name) !== true) {
+      const { comparison: _c, ...plain } = v.type;
+      values.push({ ...v, type: plain });
+    } else values.push(v);
+  }
+  return { ...module, values };
+}
+
+/**
+ * Texture name → name of the sampler it is sampled with, over a module
+ * that declares the two apart (calls shaped `textureSample(t, s, …)`).
+ * A texture that is only loaded from has no entry.
+ */
+export function textureSamplerPairs(module: Module): Record<string, string> {
+  const pairs: Record<string, string> = {};
+  const see = (e: Expr): Expr => {
+    if (e.kind === "CallIntrinsic" && e.op.samplerBinding) {
+      const [t, s] = e.args;
+      if (t && s && t.kind === "ReadInput" && t.type.kind === "Texture" && s.type.kind === "Sampler") {
+        const name = nameOfSamplerArg(s);
+        if (name !== undefined) pairs[t.name] = name;
+      }
+    }
+    return e;
+  };
+  for (const v of module.values) {
+    if (v.kind === "Function") mapStmt(v.body, { expr: see });
+    else if (v.kind === "Entry") mapStmt(v.entry.body, { expr: see });
+  }
+  return pairs;
 }
 
 function nameOfSamplerArg(e: Expr): string | undefined {

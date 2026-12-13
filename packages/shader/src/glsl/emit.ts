@@ -144,6 +144,17 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   // Entry inputs / outputs as `in`/`out` globals.
   emitEntryIO(ctx, entry);
 
+  // Module-scope constants, each name once (see the WGSL emitter).
+  const constants = new Set<string>();
+  for (const v of module.values) {
+    if (v.kind !== "Constant" || constants.has(v.name)) continue;
+    constants.add(v.name);
+    const init = v.init.kind === "Expr" ? expr(v.init.value)
+      : `${typeStr(v.init.arrayType)}(${v.init.values.map(expr).join(", ")})`;
+    w.line(`const ${typeStr(v.varType)} ${v.name} = ${init};`);
+  }
+  if (constants.size > 0) w.blank();
+
   // Module-scope variables, one an invocation.
   const variables = new Set<string>();
   for (const v of module.values) {
@@ -802,6 +813,9 @@ export function expr(e: Expr): string {
       if (e.op.emit.glsl === "textureSize" && e.args.length === 1) {
         return `textureSize(${expr(e.args[0]!)}, 0)`;
       }
+      if (e.op.emit.glsl === "") {
+        throw new Error(`emitGlsl: "${e.op.name}" has no GLSL ES 3.00 form. Use the WGSL/WebGPU target.`);
+      }
       return `${e.op.emit.glsl}(${e.args.map(expr).join(", ")})`;
     case "Conditional":
       return `((${expr(e.cond)}) ? (${expr(e.ifTrue)}) : (${expr(e.ifFalse)}))`;
@@ -834,6 +848,11 @@ export function expr(e: Expr): string {
     case "Ge": {
       // Matrix multiplications use `*` in GLSL, same as scalar/vector — driver dispatches by type.
       const op = BIN_OP[e.kind] ?? "*";
+      // GLSL ES has no `%` on floats, and its mod() floors where the IR's Mod truncates.
+      if (e.kind === "Mod" && (e.type.kind === "Float" || (e.type.kind === "Vector" && e.type.element.kind === "Float"))) {
+        const a = expr(e.lhs), b = expr(e.rhs);
+        return `(${a} - ${b} * trunc(${a} / ${b}))`;
+      }
       return `(${expr(e.lhs)} ${op} ${expr(e.rhs)})`;
     }
     case "Transpose":
@@ -1032,7 +1051,7 @@ function typeStr(t: Type): string {
       return samplerTypeStr({
         target: t.target,
         sampled: t.sampled,
-        comparison: false,
+        comparison: t.comparison === true,
       });
     case "StorageTexture":
       throw new Error(

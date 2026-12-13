@@ -39,7 +39,8 @@ export function reduceUniforms(module: Module): Module {
   const filtered: ValueDef[] = [];
   for (const v of module.values) {
     if (v.kind === "Uniform") {
-      const kept = v.uniforms.filter((u) => names.has(u.name));
+      // A pinned buffer keeps all its members: its layout is the host's.
+      const kept = v.uniforms.filter((u) => names.has(u.name) || u.keep === true);
       if (kept.length === 0) continue;
       filtered.push(kept.length === v.uniforms.length
         ? v : { ...v, uniforms: kept as readonly UniformDecl[] });
@@ -51,7 +52,7 @@ export function reduceUniforms(module: Module): Module {
       // this compile references them (the BGL already commits to the
       // slot; dropping the buffer would shift slot numbering or leave
       // the BGL with no matching shader entry).
-      if (v.kind === "StorageBuffer" && v.keep === true) {
+      if (v.keep === true) {
         filtered.push(v);
         continue;
       }

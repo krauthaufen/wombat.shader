@@ -45,7 +45,7 @@ export function inferStorageAccess(module: Module): Module {
 
   let changed = false;
   const values = module.values.map((v): ValueDef => {
-    if (v.kind !== "StorageBuffer") return v;
+    if (v.kind !== "StorageBuffer" || v.fixedAccess === true) return v;
     const usage = buffers.get(v.name);
     if (!usage) return v;
     const access = usage.written || usage.atomic ? "read_write" : "read";

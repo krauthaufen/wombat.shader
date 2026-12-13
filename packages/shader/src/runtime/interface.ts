@@ -185,6 +185,8 @@ export function buildInterface(input: BuildInterfaceInput): ProgramInterface {
   const pinnedSlots = new Set<number>();
   for (const v of input.module.values) {
     if (v.kind === "StorageBuffer" && v.keep === true) pinnedSlots.add(v.binding.slot);
+    if (v.kind === "Sampler" && v.keep === true) pinnedSlots.add(v.binding.slot);
+    if (v.kind === "Uniform") for (const u of v.uniforms) if (u.keep === true && u.slot !== undefined) pinnedSlots.add(u.slot);
   }
   const slot = { next: 0 };
   // Wrapped via a getter that skips pinned slots whenever
@@ -375,8 +377,10 @@ function collectUniforms(
       // upstream UniformDecls are ignored. Multiple effects can pin
       // (group=0, slot=0) independently and collide; centralising the
       // assignment here keeps the runtime layout consistent.
-      const group = 0;
-      const slot  = slotCounter.next++;
+      // A pinned block (`keep`) sits where its declaration says, as in the WGSL emitter.
+      const pin = decls.find((u) => u.keep === true && u.slot !== undefined);
+      const group = pin ? pin.group ?? 0 : 0;
+      const slot  = pin ? pin.slot! : slotCounter.next++;
       blocks.set(bufferName, { group, slot, fields, size, align: maxAlign });
     }
   }
@@ -403,8 +407,8 @@ function collectSamplersAndTextures(
     if (v.kind !== "Sampler") continue;
     const entry = {
       name: v.name,
-      group: 0,
-      slot: slotCounter.next++,
+      group: v.keep === true ? v.binding.group : 0,
+      slot: v.keep === true ? v.binding.slot : slotCounter.next++,
       type: v.type,
       state: (v as { state?: SamplerInfo["state"] }).state,
     };
