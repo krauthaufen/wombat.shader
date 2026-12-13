@@ -75,6 +75,7 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
     structs: new Set(),
     outLocal: undefined,
     inputVarName: undefined,
+    storage: new Map(),
     builtinInputs: builtinMap(entry, "in"),
     builtinOutputs: builtinMap(entry, "out"),
     bindings: {
@@ -95,7 +96,14 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   w.line("precision highp int;");
   const samplerTypes = new Set<string>();
   for (const v of module.values) if (v.kind === "Sampler") samplerTypes.add(typeStr(v.type));
+  for (const v of module.values) {
+    if (v.kind !== "StorageBuffer") continue;
+    if (v.access !== "read" || v.layout.kind !== "Array") continue; // (no equivalent: left undeclared, a use does not compile)
+    ctx.storage.set(v.name, v.layout.element);
+  }
+  if (ctx.storage.size > 0) samplerTypes.add("usampler2D");
   for (const t of samplerTypes) w.line(`precision highp ${t};`);
+  if (ctx.storage.size > 0) for (const l of STORAGE_LOADERS.trim().split("\n")) w.line(l);
   w.blank();
 
   // Struct types referenced by anything we'll emit.
@@ -110,8 +118,9 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   for (const v of module.values) {
     if (v.kind === "Uniform") emitUniformGroup(ctx, v.uniforms);
     else if (v.kind === "Sampler") emitSampler(ctx, v.name, v.type);
+    else if (v.kind === "StorageBuffer" && ctx.storage.has(v.name)) w.line(`uniform usampler2D ${v.name};`);
   }
-  if (module.values.some((v) => v.kind === "Uniform" || v.kind === "Sampler")) w.blank();
+  if (module.values.some((v) => v.kind === "Uniform" || v.kind === "Sampler" || v.kind === "StorageBuffer")) w.blank();
 
   // Entry inputs / outputs as `in`/`out` globals.
   emitEntryIO(ctx, entry);
@@ -169,10 +178,132 @@ interface Ctx {
    * `out.X`).
    */
   inputVarName: string | undefined;
+  /** Read-only storage buffers (arrays): name → element type. Read as textures, see STORAGE_LOADERS. */
+  storage: Map<string, Type>;
   /** Entry parameters decorated `@builtin`: their name → the GLSL built-in read in its place. */
   builtinInputs: Map<string, string>;
   /** Entry outputs decorated `@builtin`: their name → the GLSL built-in written in its place. */
   builtinOutputs: Map<string, string>;
+}
+
+// ─── Storage buffers ───────────────────────────────────────────────────
+//
+// GLSL ES 3.00 has no buffer blocks. A read-only storage buffer that is an
+// array is read as a TEXTURE instead: a `usampler2D` of the buffer's name,
+// one 32-bit word a texel (R32UI), `2^WGL_SHIFT` texels a row, the words in
+// the buffer's order. `Name[i]` and `Name[i].member…` become word loads at
+// the offsets WGSL's layout gives the element type, so the host uploads
+// the same bytes it would give WebGPU. The row width is the host's: it
+// defines WGL_SHIFT / WGL_MASK ahead of this (after the precision lines)
+// when its textures are not 4096 wide.
+const STORAGE_LOADERS = `
+#ifndef WGL_SHIFT
+#define WGL_SHIFT 12u
+#define WGL_MASK 4095u
+#endif
+uint _wsb_u(highp usampler2D s, uint w) { return texelFetch(s, ivec2(int(w & WGL_MASK), int(w >> WGL_SHIFT)), 0).r; }
+float _wsb_f(highp usampler2D s, uint w) { return uintBitsToFloat(_wsb_u(s, w)); }
+`;
+
+const roundUp = (n: number, a: number): number => Math.ceil(n / a) * a;
+
+/** WGSL's alignment and size of a type in a storage buffer. */
+function storageLayout(t: Type): { align: number; size: number } {
+  switch (t.kind) {
+    case "Int": case "Float": return { align: 4, size: 4 };
+    case "Vector": return t.dim === 2 ? { align: 8, size: 8 } : t.dim === 3 ? { align: 16, size: 12 } : { align: 16, size: 16 };
+    case "Matrix": {
+      const col = storageLayout({ kind: "Vector", element: t.element, dim: t.rows } as Type);
+      return { align: col.align, size: t.cols * roundUp(col.size, col.align) };
+    }
+    case "Array": {
+      if (t.length === "runtime") throw new Error("glsl: a runtime-sized array inside a storage buffer element");
+      const e = storageLayout(t.element);
+      return { align: e.align, size: t.length * roundUp(e.size, e.align) };
+    }
+    case "Struct": {
+      let off = 0, align = 4;
+      for (const f of t.fields) {
+        const l = storageLayout(f.type);
+        off = roundUp(off, l.align) + l.size;
+        align = Math.max(align, l.align);
+      }
+      return { align, size: roundUp(off, align) };
+    }
+    default: throw new Error(`glsl: a value of kind '${t.kind}' cannot be read from a storage buffer`);
+  }
+}
+
+/** GLSL for the value of type `t` at byte offset `off` (a uint expression) of storage buffer `name`. */
+function storageLoad(name: string, off: string, t: Type): string {
+  const word = (bytes: number): string => bytes === 0 ? `((${off}) >> 2u)` : `(((${off}) + ${bytes}u) >> 2u)`;
+  const at = (bytes: number): string => bytes === 0 ? off : `(${off}) + ${bytes}u`;
+  switch (t.kind) {
+    case "Float": return `_wsb_f(${name}, ${word(0)})`;
+    case "Int": return t.signed ? `int(_wsb_u(${name}, ${word(0)}))` : `_wsb_u(${name}, ${word(0)})`;
+    case "Vector": {
+      const comps = Array.from({ length: t.dim }, (_, i) => storageLoad(name, at(4 * i), t.element));
+      return `${typeStr(t)}(${comps.join(", ")})`;
+    }
+    case "Matrix": {
+      const colT = { kind: "Vector", element: t.element, dim: t.rows } as Type;
+      const l = storageLayout(colT), stride = roundUp(l.size, l.align);
+      const cols = Array.from({ length: t.cols }, (_, c) => storageLoad(name, at(stride * c), colT));
+      return `${typeStr(t)}(${cols.join(", ")})`;
+    }
+    case "Array": {
+      if (t.length === "runtime") throw new Error("glsl: a runtime-sized array inside a storage buffer element");
+      const l = storageLayout(t.element), stride = roundUp(l.size, l.align);
+      const items = Array.from({ length: t.length }, (_, i) => storageLoad(name, at(stride * i), t.element));
+      return `${typeStr(t)}(${items.join(", ")})`;
+    }
+    case "Struct": {
+      let o = 0;
+      const members: string[] = [];
+      for (const f of t.fields) {
+        const l = storageLayout(f.type);
+        o = roundUp(o, l.align);
+        members.push(storageLoad(name, at(o), f.type));
+        o += l.size;
+      }
+      return `${t.name}(${members.join(", ")})`;
+    }
+    default: throw new Error(`glsl: a value of kind '${t.kind}' cannot be read from a storage buffer`);
+  }
+}
+
+/**
+ * `e` as a place inside a storage buffer: `Name[i]`, or a member or item of
+ * such a place. Gives the buffer, the place's byte offset and its type.
+ */
+function storagePlace(e: Expr): { name: string; off: string; type: Type } | undefined {
+  const storage = currentCtx?.storage;
+  if (storage === undefined || storage.size === 0) return undefined;
+  if (e.kind === "Item") {
+    const t = e.target;
+    const index = e.index.type.kind === "Int" && !e.index.type.signed ? expr(e.index) : `uint(${expr(e.index)})`;
+    if (t.kind === "ReadInput" && t.scope === "Uniform" && storage.has(t.name)) {
+      const elem = storage.get(t.name)!;
+      const l = storageLayout(elem);
+      return { name: t.name, off: `${index} * ${roundUp(l.size, l.align)}u`, type: elem };
+    }
+    const inner = storagePlace(t);
+    if (inner === undefined || inner.type.kind !== "Array") return undefined;
+    const l = storageLayout(inner.type.element);
+    return { name: inner.name, off: `(${inner.off}) + ${index} * ${roundUp(l.size, l.align)}u`, type: inner.type.element };
+  }
+  if (e.kind === "Field") {
+    const inner = storagePlace(e.target);
+    if (inner === undefined || inner.type.kind !== "Struct") return undefined;
+    let o = 0;
+    for (const f of inner.type.fields) {
+      const l = storageLayout(f.type);
+      o = roundUp(o, l.align);
+      if (f.name === e.name) return { name: inner.name, off: o === 0 ? inner.off : `(${inner.off}) + ${o}u`, type: f.type };
+      o += l.size;
+    }
+  }
+  return undefined;
 }
 
 // GLSL reserves every identifier that starts with `gl_`. An entry may name a
@@ -738,10 +869,16 @@ export function expr(e: Expr): string {
     case "VecEq":
     case "VecNeq":
       return `${VEC_BIN_FN[e.kind]}(${expr(e.lhs)}, ${expr(e.rhs)})`;
-    case "Field":
+    case "Field": {
+      const place = storagePlace(e);
+      if (place !== undefined) return storageLoad(place.name, place.off, place.type);
       return `${expr(e.target)}.${member(e.name)}`;
-    case "Item":
+    }
+    case "Item": {
+      const place = storagePlace(e);
+      if (place !== undefined) return storageLoad(place.name, place.off, place.type);
       return `${expr(e.target)}[${expr(e.index)}]`;
+    }
     case "DebugPrintf":
       // GLSL has no printf; lower to a noop comment.
       return `/* debugPrintf */ 0`;
