@@ -23,13 +23,33 @@ import { mapExprChildren as _mapExprChildren, mapStmtChildren } from "./transfor
 const MIN_NODES_FOR_CSE = 3;
 
 export function cse(module: Module): Module {
-  const values = module.values.map((v) => {
-    if (v.kind === "Function") return { ...v, body: cseStmt(v.body) };
-    if (v.kind === "Entry") return { ...v, entry: { ...v.entry, body: cseStmt(v.entry.body) } };
-    return v;
-  });
-  return { ...module, values };
+  // Storage buffers the module writes: a read of one is not a value either
+  // (`a[i] = x; … a[i]` must load again).
+  const buffers = new Set<string>();
+  for (const v of module.values) if (v.kind === "StorageBuffer") buffers.add(v.name);
+  const written = new Set<string>();
+  const scan = (n: unknown): void => {
+    if (Array.isArray(n)) { for (const c of n) scan(c); return; }
+    if (n === null || typeof n !== "object") return;
+    const o = n as { kind?: unknown; var?: { name?: unknown } };
+    if (o.kind === "LVar" && typeof o.var?.name === "string" && buffers.has(o.var.name)) written.add(o.var.name);
+    for (const k of Object.keys(o)) if (k !== "span" && k !== "type") scan((o as Record<string, unknown>)[k]);
+  };
+  if (buffers.size > 0) for (const v of module.values) if (v.kind === "Function" || v.kind === "Entry") scan(v);
+  writtenStorage = written;
+  try {
+    const values = module.values.map((v) => {
+      if (v.kind === "Function") return { ...v, body: cseStmt(v.body) };
+      if (v.kind === "Entry") return { ...v, entry: { ...v.entry, body: cseStmt(v.entry.body) } };
+      return v;
+    });
+    return { ...module, values };
+  } finally { writtenStorage = NONE; }
 }
+
+const NONE: ReadonlySet<string> = new Set();
+/** The storage buffers written by the module `cse` is working on. */
+let writtenStorage: ReadonlySet<string> = NONE;
 
 /**
  * Counter scope for `_cseN` temp names. Held in module-private state
@@ -164,6 +184,7 @@ function readsMutable(e: Expr): boolean {
   const walk = (x: Expr): void => {
     if (found) return;
     if (x.kind === "Var" && x.var.mutable) { found = true; return; }
+    if (x.kind === "ReadInput" && writtenStorage.has(x.name)) { found = true; return; }
     _mapExprChildren(x, (c) => { walk(c); return c; });
   };
   walk(e);

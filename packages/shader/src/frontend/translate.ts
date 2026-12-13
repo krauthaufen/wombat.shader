@@ -939,7 +939,7 @@ function translateProperty(node: ts.PropertyAccessExpression, ctx: Ctx): Expr {
       }
     }
   }
-  return { kind: "Field", target, name: propName, type: Tf32 };
+  return { kind: "Field", target, name: propName, type: structFieldType(target.type, propName) };
 }
 
 const SWIZ_INDEX: Record<string, number> = {
@@ -1024,7 +1024,7 @@ function translateLExpr(node: ts.Expression, ctx: Ctx): LExpr {
         return { kind: "LSwizzle", target, comps: swiz, type };
       }
     }
-    return { kind: "LField", target, name: propName, type: Tf32 };
+    return { kind: "LField", target, name: propName, type: structFieldType(target.type, propName) };
   }
   if (ts.isElementAccessExpression(node)) {
     const target = translateLExpr(node.expression, ctx);
@@ -1231,4 +1231,13 @@ function describeType(t: Type): string {
     case "Bool": return "bool";
     default: return t.kind;
   }
+}
+
+/** The type of member `name` of a struct type (f32 when it is not known: not a struct, no such member). */
+function structFieldType(t: Type, name: string): Type {
+  if (t.kind === "Struct") {
+    const f = t.fields.find((x) => x.name === name);
+    if (f !== undefined) return f.type;
+  }
+  return Tf32;
 }
