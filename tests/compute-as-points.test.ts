@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { parseWgsl } from "@aardworx/wombat.shader/wgsl";
 import { parseShader } from "@aardworx/wombat.shader/frontend";
 import { stage, compileModule } from "@aardworx/wombat.shader";
-import { computeAsPoints, COMPUTE_POINTS } from "@aardworx/wombat.shader/passes";
+import { computeAsPoints, COMPUTE_POINTS, deferredLayout } from "@aardworx/wombat.shader/passes";
 import type { Module, Type, ValueDef } from "@aardworx/wombat.shader/ir";
 
 const Tf32: Type = { kind: "Float", width: 32 };
@@ -149,14 +149,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let o = recs[gid.x * 2u + 1u];
   store(o, vec4<f32>(heap[a], heap[a + 1u], heap[a + 2u], heap[a + 3u]) * 2.0);
 }`;
-  it("a write inside a function needs maxDeferredWords", () => {
-    expect(() => computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12 })).toThrow(/maxDeferredWords/);
+  it("a write inside a function needs deferredWrites", () => {
+    expect(() => computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12 })).toThrow(/deferredWrites/);
   });
   it("one deferred site; log pass and scatter pass emit GLSL", () => {
-    const p = computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12, maxDeferredWords: 4 });
+    const p = computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12, deferredWrites: 4 });
     expect(p.sites.length).toBe(1);
     expect(p.sites[0]!.deferred).toBe(true);
-    const log = compileModule(p.module(0, 16, 2), { target: "glsl" });
+    const log = compileModule(p.module(0, 16, { attachments: 4, wide: false }), { target: "glsl" });
     const fs = log.stages.find((s) => s.stage === "fragment")!.source;
     expect(fs).toContain("gl_FragCoord");
     expect(fs).toContain("_cs_o3");
@@ -165,5 +165,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     expect(vs).toContain("_cs_sa");
     expect(vs).toContain("texelFetch");
     if (process.env.SHOW) console.log(fs, vs);
+  });
+  it("four words a texel: entries are texels; a buffer with limit 0 is not drawn", () => {
+    const p = computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12, deferredWrites: { heap: 2 } });
+    const t = { attachments: 8, wide: true };
+    expect(deferredLayout(t)).toEqual({ headers: 2, values: 6, entries: 6 });
+    const log = compileModule(p.module(0, 16, t), { target: "glsl" });
+    const fs = log.stages.find((s) => s.stage === "fragment")!.source;
+    expect(fs).toContain("_cs_put_heap");
+    expect(fs).toContain("_cs_o7");
+    expect(fs).not.toContain("_cs_o8");
+    const vs = compileModule(p.scatter(t), { target: "glsl" }).stages.find((s) => s.stage === "vertex")!.source;
+    expect(vs).toContain("_cs_h1");
+    expect(vs).toContain("_cs_v5");
+    if (process.env.SHOW) console.log(fs, vs);
+    expect(computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12, deferredWrites: { heap: 0 } }).sites.length).toBe(0);
   });
 });

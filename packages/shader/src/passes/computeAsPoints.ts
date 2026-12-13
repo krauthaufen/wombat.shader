@@ -41,13 +41,17 @@
 //
 //   - the LOG pass: a fragment kernel over scratch textures. A fragment
 //     is (invocation, page); it runs the body, which keeps every write to
-//     the buffer in the log, and puts out the page's entries: `pairs`
-//     pairs of colour outputs, four addresses and their four words.
+//     the buffer in the log, and puts out the page's entries in its
+//     colour outputs (`deferredLayout`): pairs of outputs, four addresses
+//     and their four words. Where the host keeps the buffer four words a
+//     texel, an entry is a TEXEL: the log merges the words written to one,
+//     a header word is `texel << 4 | mask of the words written`, and an
+//     output holds the texel's four words.
 //   - the SCATTER pass (`scatter()`, the same module for every shader): a
 //     point an entry, put on the texel its address names.
 //
 // The host says how many words an invocation may write to such a buffer
-// (`maxDeferredWords`). Nothing is copied for it: the log pass reads the
+// (`deferredWrites`). Nothing is copied for it: the log pass reads the
 // buffer itself, the scatter pass only the scratch textures.
 //
 // Not possible: atomics; `textureStore` in functions other than the entry.
@@ -71,10 +75,13 @@ export interface ComputePointsOptions {
    */
   readonly maxLoopWrites?: number;
   /**
-   * The most words an invocation writes to a buffer that is written inside
-   * functions other than the entry (a deferred buffer, see above).
+   * The most log entries an invocation writes to a buffer that is written
+   * inside functions other than the entry (a deferred buffer, see above):
+   * words, or texels where the host keeps the buffer four words a texel.
+   * One number for all, or one a buffer; 0: this pipeline's dispatches
+   * never write that buffer (it is not drawn).
    */
-  readonly maxDeferredWords?: number;
+  readonly deferredWrites?: number | Readonly<Record<string, number>>;
   /** Name used in messages. */
   readonly label?: string;
 }
@@ -110,16 +117,32 @@ export interface ComputePoints {
    * many words the log of a buffer holds (the words one invocation may
    * write to it).
    */
-  module(site: number, logWords: number, pairs?: number): Module;
+  module(site: number, logWords: number, layout?: DeferredTarget): Module;
   /**
-   * The scatter pass of a deferred site: vertex `4 * f + c` is word c of
-   * fragment f of one pair of the log pass's outputs (`COMPUTE_POINTS.scatterAddr`,
-   * `.scatterVal`, textures of the same size). `_cs_tgt`: xy the size of
-   * the buffer's texture, z its words a texel (1 or 4), w the component
-   * this draw keeps when there are four (drawn once for every component,
-   * with only that one written).
+   * The scatter pass of a deferred site, of a buffer with one word a texel:
+   * vertex `4 * f + c` is word c of fragment f of one pair of the log
+   * pass's outputs (`COMPUTE_POINTS.scatterAddr`, `.scatterVal`, textures of
+   * the same size). `_cs_tgt`: xy the size of the buffer's texture.
+   *
+   * With `layout.wide` (four words a texel): vertex f, instance e is entry e
+   * of fragment f; all the log pass's outputs are bound (`_cs_h<i>` the
+   * headers, `_cs_v<i>` the values). `_cs_tgt.w`: 4 = the draw keeps the
+   * entries whose four words were all written (drawn with all components
+   * written); 0..3 = it keeps, of the others, those that wrote that
+   * component (drawn with only that one written).
    */
-  scatter(): Module;
+  scatter(layout?: DeferredTarget): Module;
+}
+
+/** The colour outputs a log pass has, and whether its buffer has four words a texel. */
+export interface DeferredTarget { readonly attachments: number; readonly wide: boolean }
+
+/** How a log pass uses its outputs: `headers` of addresses, then `values`; `entries` a fragment. */
+export function deferredLayout(t: DeferredTarget): { headers: number; values: number; entries: number } {
+  if (!t.wide) { const pairs = Math.max(1, Math.floor(t.attachments / 2)); return { headers: pairs, values: pairs, entries: 4 * pairs }; }
+  const headers = t.attachments > 5 ? 2 : 1;
+  const values = Math.max(1, Math.min(t.attachments - headers, 4 * headers));
+  return { headers, values, entries: values };
 }
 
 /** Names the host needs: the uniforms it fills in, the entries. */
@@ -439,6 +462,10 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     const signature: FunctionSignature = { name: `_cs_load_${b}`, returnType: Tu32, parameters: [{ name: "w", type: Tu32, modifier: "in" }] };
     return { id: signature.name, signature, pure: false };
   };
+  const putRef = (b: string): FunctionRef => {
+    const signature: FunctionSignature = { name: `_cs_put_${b}`, returnType: Tvoid, parameters: [{ name: "w", type: Tu32, modifier: "in" }, { name: "bits", type: Tu32, modifier: "in" }] };
+    return { id: signature.name, signature, pure: false };
+  };
   const logRef = (i: number, type: Type): FunctionRef => {
     const signature: FunctionSignature = {
       name: `_cs_log${i}`, returnType: Tvoid,
@@ -648,14 +675,18 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     if (s.kind === "texture") throw new Error(`${name}: textureStore inside functions other than the entry cannot be drawn ("${s.target}")`);
     deferred.add(s.target);
   });
-  if (deferred.size > 0 && opts.maxDeferredWords === undefined) {
-    throw new Error(`${name}: storage buffer "${[...deferred][0]}" is written inside a function other than the entry; pass maxDeferredWords (the words an invocation may write to it)`);
-  }
+  const limitOf = (b: string): number => {
+    const d = opts.deferredWrites;
+    const n = typeof d === "number" ? d : d?.[b];
+    if (n === undefined) throw new Error(`${name}: storage buffer "${b}" is written inside a function other than the entry; pass deferredWrites (the log entries an invocation may write to it)`);
+    return n;
+  };
+  for (const b of deferred) limitOf(b);
   for (const b of deferred) logged.add(b);
   // what the host draws: a write each, and each deferred buffer once
   const drawn: ({ write: number } | { buffer: string })[] = [];
   sites.forEach((s, i) => { if (!deferred.has(s.target)) drawn.push({ write: i }); });
-  for (const b of deferred) drawn.push({ buffer: b });
+  for (const b of deferred) if (limitOf(b) > 0) drawn.push({ buffer: b });
 
   // the entry's constants, for the loops' bounds (a name declared twice is left out)
   const consts = new Map<string, Node>();
@@ -684,7 +715,8 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
 
   const shift = opts.widthLog2, mask = ((1 << shift) - 1) >>> 0;
 
-  const build = (which: number, cap: number, pairs = 1): Module => {
+  const build = (which: number, cap: number, target: DeferredTarget = { attachments: 2, wide: false }): Module => {
+    const lay = deferredLayout(target);
     const what = drawn[which]!;
     const k = "write" in what ? what.write : -2;
     const { body, others, site, usedBuffers, usedTextures, usedBuiltins } = lower(k);
@@ -715,14 +747,59 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     const variable = (v: Var): ValueDef => ({ kind: "Variable", name: v.name, varType: v.type });
     for (const [semantic, v] of Object.entries(builtins)) if (usedBuiltins.has(semantic)) out.push(variable(v));
     out.push(variable(vVal), variable(vAt), variable(vOn), variable(vN), variable(vK));
-    const logs = [...logged].map((b) => ({ b, ...logVars(b, cap) }));
-    for (const l of logs) out.push(variable(l.at), variable(l.val), variable(l.n));
+    // (the log of a log pass's own buffer is of texels where the buffer has four words a texel)
+    const wideLog = (b: string): boolean => k === -2 && target.wide && b === s.target;
+    const logs = [...logged].map((b) => {
+      const v = logVars(b, cap);
+      if (!wideLog(b)) return { b, ...v, msk: undefined as Var | undefined };
+      return { b, at: v.at, n: v.n, val: mvar(v.val.name, { kind: "Array", element: Tv4u, length: cap }), msk: mvar(`_cs_lm_${b}`, { kind: "Array", element: Tu32, length: cap }) as Var | undefined };
+    });
+    for (const l of logs) { out.push(variable(l.at), variable(l.val), variable(l.n)); if (l.msk !== undefined) out.push(variable(l.msk)); }
+    const sh = (kind: "ShiftLeft" | "ShiftRight", lhs: Expr, rhs: Expr): Expr => ({ kind, lhs, rhs, type: Tu32 });
+    const band = (lhs: Expr, rhs: Expr): Expr => ({ kind: "BitAnd", lhs, rhs, type: Tu32 });
 
     // loads of a logged buffer: the last write of that word, else the buffer
     for (const l of logs) {
       if (!usedBuffers.has(l.b)) continue;
       const w: Var = { name: "w", type: Tu32, mutable: false }, i = mvar("i", Ti32);
       const item = (arr: Var, ix: Expr): Expr => ({ kind: "Item", target: rd(arr), index: ix, type: Tu32 });
+      if (l.msk !== undefined) {
+        // of texels: the entry of the word's texel, if it wrote that word
+        const c: Var = { name: "c", type: Ti32, mutable: false }, t: Var = { name: "t", type: Tu32, mutable: false };
+        const hit = and(cmp("Eq", item(l.at, rd(i)), rd(t)), { kind: "Neq", lhs: band(sh("ShiftRight", item(l.msk, rd(i)), conv(rd(c), Tu32)), cu(1)), rhs: cu(0), type: Tbool });
+        out.push({ kind: "Function", signature: loadRef(l.b).signature, attributes: ["no_inline"], body: seq(
+          let_(t, sh("ShiftRight", rd(w), cu(2))), let_(c, conv(band(rd(w), cu(3)), Ti32)),
+          {
+            kind: "For", init: let_(i, bin("Sub", rd(l.n), ci(1))), cond: cmp("Ge", rd(i), ci(0)), step: set(i, bin("Sub", rd(i), ci(1))),
+            body: { kind: "If", cond: hit, then: { kind: "ReturnValue", value: { kind: "VecItem", value: { kind: "Item", target: rd(l.val), index: rd(i), type: Tv4u }, index: rd(c), type: Tu32 } } },
+          },
+          { kind: "ReturnValue", value: { kind: "Item", target: { kind: "ReadInput", scope: "Uniform", name: l.b, type: Twords }, index: rd(w), type: Tu32 } },
+        ) });
+        // … and a word written: into its texel's entry, a new one if there is none
+        const bits: Var = { name: "bits", type: Tu32, mutable: false }, bit: Var = { name: "bit", type: Tu32, mutable: false };
+        const lv = (arr: Var, ix: Expr, type: Type): Node => ({ kind: "LItem", target: { kind: "LVar", var: arr, type: arr.type }, index: ix, type });
+        const setWord = (ix: Expr): Stmt => ({ kind: "Write", target: { kind: "LItem", target: lv(l.val, ix, Tv4u), index: rd(c), type: Tu32 }, value: rd(bits) });
+        out.push({ kind: "Function", attributes: ["no_inline"], signature: putRef(l.b).signature, body: seq(
+          let_(t, sh("ShiftRight", rd(w), cu(2))), let_(c, conv(band(rd(w), cu(3)), Ti32)),
+          let_(bit, sh("ShiftLeft", cu(1), band(rd(w), cu(3)))),
+          {
+            kind: "For", init: let_(i, ci(0)), cond: cmp("Lt", rd(i), rd(l.n)), step: set(i, bin("Add", rd(i), ci(1))),
+            body: { kind: "If", cond: cmp("Eq", item(l.at, rd(i)), rd(t)), then: seq(
+              setWord(rd(i)),
+              { kind: "Write", target: lv(l.msk, rd(i), Tu32), value: { kind: "BitOr", lhs: item(l.msk, rd(i)), rhs: rd(bit), type: Tu32 } },
+              { kind: "Return" },
+            ) },
+          },
+          { kind: "If", cond: cmp("Lt", rd(l.n), ci(cap)), then: seq(
+            { kind: "Write", target: lv(l.at, rd(l.n), Tu32), value: rd(t) },
+            { kind: "Write", target: lv(l.val, rd(l.n), Tv4u), value: zero(Tv4u) },
+            setWord(rd(l.n)),
+            { kind: "Write", target: lv(l.msk, rd(l.n), Tu32), value: rd(bit) },
+            set(l.n, bin("Add", rd(l.n), ci(1))),
+          ) },
+        ) } as ValueDef);
+        continue;
+      }
       out.push({ kind: "Function", signature: loadRef(l.b).signature, attributes: ["no_inline"], body: seq(
         {
           kind: "For", init: let_(i, bin("Sub", rd(l.n), ci(1))), cond: cmp("Ge", rd(i), ci(0)), step: set(i, bin("Sub", rd(i), ci(1))),
@@ -738,6 +815,15 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
       const l = logs.find((x) => x.b === st.target)!;
       const at: Var = { name: "at", type: Ti32, mutable: false }, v: Var = { name: "v", type: st.type, mutable: false };
       const put = (arr: Var, value: Expr): Stmt => ({ kind: "Write", target: { kind: "LItem", target: { kind: "LVar", var: arr, type: arr.type }, index: rd(l.n), type: Tu32 }, value });
+      if (l.msk !== undefined) {
+        out.push({ kind: "Function", signature: logRef(i, st.type).signature, attributes: ["no_inline"], body: {
+          kind: "If", cond: cmp("Ge", rd(at), ci(0)),
+          then: seq(...st.words.map((w): Stmt => ({
+            kind: "Expression", value: { kind: "Call", fn: putRef(l.b), args: [conv(bin("Add", rd(at), ci(w.off)), Tu32), w.bits(rd(v))], type: Tvoid },
+          }))),
+        } });
+        return;
+      }
       out.push({ kind: "Function", signature: logRef(i, st.type).signature, attributes: ["no_inline"], body: {
         kind: "If", cond: cmp("Ge", rd(at), ci(0)),
         then: seq(...st.words.map((w): Stmt => ({
@@ -812,21 +898,35 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
         set(vN, ci(0)), set(vK, ci(-1)), set(vOn, cb(false)),
         ...logs.map((x) => set(x.n, ci(0))),
         { kind: "If", cond: cmp("Lt", rd(id), bin("Mul", bin("Mul", dx, dy), comp(rd(d), 2))), then: { kind: "Expression", value: { kind: "Call", fn: bodyRef, args: [], type: Tvoid } } },
-        let_(first, bin("Mul", conv(bin("Mod", rd(f), rd(pages)), Ti32), ci(4 * pairs))),
+        let_(first, bin("Mul", conv(bin("Mod", rd(f), rd(pages)), Ti32), ci(lay.entries))),
       );
       const outputs: EntryParameter[] = [];
-      for (let i = 0; i < pairs; i++) {
-        const e = (c: number): Expr => bin("Add", rd(first), ci(4 * i + c));
-        const item = (arr: Var, c: number): Expr => ({ kind: "Item", target: rd(arr), index: e(c), type: Tu32 });
-        const live = (c: number): Expr => cmp("Lt", e(c), rd(l.n));
-        const quad = (g: (c: number) => Expr): Expr => ({ kind: "NewVector", components: [0, 1, 2, 3].map(g), type: Tv4u });
-        const oa = `_cs_o${2 * i}`, ov = `_cs_o${2 * i + 1}`;
-        outputs.push(
-          { name: oa, type: Tv4u, semantic: oa, decorations: [{ kind: "Location", value: 2 * i }] },
-          { name: ov, type: Tv4u, semantic: ov, decorations: [{ kind: "Location", value: 2 * i + 1 }] });
-        head.push(
-          { kind: "WriteOutput", name: oa, value: { kind: "Expr", value: quad((c) => ({ kind: "Conditional", cond: live(c), ifTrue: item(l.at, c), ifFalse: cu(0xffffffff), type: Tu32 })) } },
-          { kind: "WriteOutput", name: ov, value: { kind: "Expr", value: quad((c) => ({ kind: "Conditional", cond: live(c), ifTrue: item(l.val, c), ifFalse: cu(0), type: Tu32 })) } });
+      const quad = (g: (c: number) => Expr): Expr => ({ kind: "NewVector", components: [0, 1, 2, 3].map(g), type: Tv4u });
+      const put = (at: number, value: Expr): void => {
+        const o = `_cs_o${at}`;
+        outputs.push({ name: o, type: Tv4u, semantic: o, decorations: [{ kind: "Location", value: at }] });
+        head.push({ kind: "WriteOutput", name: o, value: { kind: "Expr", value } });
+      };
+      const entry = (n: number): Expr => bin("Add", rd(first), ci(n));
+      const live = (n: number): Expr => cmp("Lt", entry(n), rd(l.n));
+      const item = (arr: Var, n: number, type: Type = Tu32): Expr => ({ kind: "Item", target: rd(arr), index: entry(n), type });
+      const msk = l.msk;
+      if (msk !== undefined) {
+        // headers (texel << 4 | mask, four an output; 0: no entry), then a texel's words an output
+        for (let h = 0; h < lay.headers; h++) {
+          put(h, quad((c) => 4 * h + c >= lay.entries ? cu(0) : ({
+            kind: "Conditional", cond: live(4 * h + c), ifFalse: cu(0), type: Tu32,
+            ifTrue: { kind: "BitOr", lhs: sh("ShiftLeft", item(l.at, 4 * h + c), cu(4)), rhs: item(msk, 4 * h + c), type: Tu32 },
+          })));
+        }
+        for (let v = 0; v < lay.values; v++) {
+          put(lay.headers + v, { kind: "Conditional", cond: live(v), ifTrue: item(l.val, v, Tv4u), ifFalse: zero(Tv4u), type: Tv4u });
+        }
+      } else {
+        for (let i = 0; i < lay.headers; i++) {
+          put(2 * i, quad((c) => ({ kind: "Conditional", cond: live(4 * i + c), ifTrue: item(l.at, 4 * i + c), ifFalse: cu(0xffffffff), type: Tu32 })));
+          put(2 * i + 1, quad((c) => ({ kind: "Conditional", cond: live(4 * i + c), ifTrue: item(l.val, 4 * i + c), ifFalse: cu(0), type: Tu32 })));
+        }
       }
       const corner = (n: number): Expr => ({ kind: "Conditional", cond: cmp("Eq", input(inVertex), cu(n)), ifTrue: cf(3), ifFalse: cf(-1), type: Tf32 });
       const tri: EntryDef = {
@@ -902,9 +1002,10 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     return { ...module, types: types(), values: out };
   };
 
-  const scatter = (): Module => {
+  const scatter = (target: DeferredTarget = { attachments: 2, wide: false }): Module => {
     const Tsmp: Type = { kind: "Sampler", target: "2D", sampled: Tu32 as never, comparison: false };
     const smp = (n: string): Expr => ({ kind: "ReadInput", scope: "Uniform", name: n, type: Tsmp });
+    if (target.wide) return scatterWide(deferredLayout(target), Tsmp, smp);
     const inVertex: EntryParameter = { name: "_cs_vid", type: Tu32, semantic: "vertex_index", decorations: [{ kind: "Builtin", value: "vertex_index" }] };
     const outPosition: EntryParameter = { name: "gl_Position", type: Tv4f, semantic: "Positions", decorations: [{ kind: "Builtin", value: "position" }] };
     const varying = (): EntryParameter => ({ name: "_cs_out", type: Tv4u, semantic: "_cs_out", decorations: [{ kind: "Location", value: 0 }, { kind: "Interpolation", mode: "flat" }] });
@@ -968,8 +1069,82 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     ] } as Module;
   };
 
+  /** The scatter pass of a buffer with four words a texel: see `ComputePoints.scatter`. */
+  const scatterWide = (lay: { headers: number; values: number; entries: number }, Tsmp: Type, smp: (n: string) => Expr): Module => {
+    const inVertex: EntryParameter = { name: "_cs_vid", type: Tu32, semantic: "vertex_index", decorations: [{ kind: "Builtin", value: "vertex_index" }] };
+    const inInstance: EntryParameter = { name: "_cs_iid", type: Tu32, semantic: "instance_index", decorations: [{ kind: "Builtin", value: "instance_index" }] };
+    const outPosition: EntryParameter = { name: "gl_Position", type: Tv4f, semantic: "Positions", decorations: [{ kind: "Builtin", value: "position" }] };
+    const varying = (): EntryParameter => ({ name: "_cs_out", type: Tv4u, semantic: "_cs_out", decorations: [{ kind: "Location", value: 0 }, { kind: "Interpolation", mode: "flat" }] });
+    const input = (q: EntryParameter): Expr => ({ kind: "ReadInput", scope: "Input", name: q.name, type: q.type });
+    const tgtU: Expr = { kind: "ReadInput", scope: "Uniform", name: COMPUTE_POINTS.target, type: Tv4u };
+    const f: Var = { name: "f", type: Tu32, mutable: false }, e: Var = { name: "e", type: Tu32, mutable: false };
+    const ws: Var = { name: "ws", type: Tu32, mutable: false }, at: Var = { name: "at", type: Tv2i, mutable: false };
+    const head = mvar("head", Tv4u), words = mvar("words", Tv4u);
+    const h: Var = { name: "h", type: Tu32, mutable: false }, m: Var = { name: "m", type: Tu32, mutable: false };
+    const t: Var = { name: "t", type: Tu32, mutable: false }, p: Var = { name: "p", type: Tv2i, mutable: false };
+    const tgt: Var = { name: "tgt", type: Tv2i, mutable: false }, want: Var = { name: "want", type: Tu32, mutable: false };
+    const pos = mvar("pos", Tv4f), val = mvar("val", Tv4u);
+    const fetch = (n: string): Expr => ({ kind: "CallIntrinsic", op: lookupIntrinsic("texelFetch")!, args: [smp(n), rd(at), ci(0)], type: Tv4u });
+    const u = (kind: "BitAnd" | "ShiftRight", lhs: Expr, rhs: Expr): Expr => ({ kind, lhs, rhs, type: Tu32 });
+    const ne = (lhs: Expr, rhs: Expr): Expr => ({ kind: "Neq", lhs, rhs, type: Tbool });
+    const px = comp(rd(p), 0), py = comp(rd(p), 1);
+    const inside = and(cmp("Lt", px, comp(rd(tgt), 0)), cmp("Lt", py, comp(rd(tgt), 1)));
+    const ndc = (v: Expr, size: Expr): Expr => bin("Sub", bin("Mul", bin("Div", bin("Add", conv(v, Tf32), cf(0.5)), conv(size, Tf32)), cf(2)), cf(1));
+    // all four written: the draw of whole texels; else the draw of each component it wrote
+    const keep: Expr = {
+      kind: "Conditional", type: Tbool, cond: cmp("Eq", rd(want), cu(4)),
+      ifTrue: cmp("Eq", rd(m), cu(15)),
+      ifFalse: and(ne(rd(m), cu(15)), ne(u("BitAnd", u("ShiftRight", rd(m), rd(want)), cu(1)), cu(0))),
+    };
+    const vs: EntryDef = {
+      name: COMPUTE_POINTS.vertex, stage: "vertex", inputs: [inVertex, inInstance], outputs: [outPosition, varying()], arguments: [], returnType: Tvoid, decorations: [],
+      body: seq(
+        let_(f, input(inVertex)), let_(e, input(inInstance)),
+        let_(ws, conv(comp({ kind: "CallIntrinsic", op: lookupIntrinsic("textureSize")!, args: [smp("_cs_h0"), ci(0)], type: Tv2i }, 0), Tu32)),
+        let_(at, { kind: "NewVector", components: [conv(bin("Mod", rd(f), rd(ws)), Ti32), conv(bin("Div", rd(f), rd(ws)), Ti32)], type: Tv2i }),
+        { kind: "Declare", var: head, init: { kind: "Expr", value: zero(Tv4u) } },
+        { kind: "Declare", var: words, init: { kind: "Expr", value: zero(Tv4u) } },
+        ...Array.from({ length: lay.headers }, (_, i): Stmt => ({ kind: "If", cond: cmp("Eq", u("ShiftRight", rd(e), cu(2)), cu(i)), then: set(head, fetch(`_cs_h${i}`)) })),
+        ...Array.from({ length: lay.values }, (_, i): Stmt => ({ kind: "If", cond: cmp("Eq", rd(e), cu(i)), then: set(words, fetch(`_cs_v${i}`)) })),
+        let_(h, { kind: "VecItem", value: rd(head), index: conv(u("BitAnd", rd(e), cu(3)), Ti32), type: Tu32 }),
+        let_(m, u("BitAnd", rd(h), cu(15))),
+        let_(want, comp(tgtU, 3)),
+        { kind: "Declare", var: pos, init: { kind: "Expr", value: { kind: "NewVector", components: [cf(2), cf(2), cf(2), cf(1)], type: Tv4f } } },
+        { kind: "Declare", var: val, init: { kind: "Expr", value: zero(Tv4u) } },
+        let_(tgt, { kind: "Convert", value: { kind: "VecSwizzle", value: tgtU, comps: ["x", "y"], type: Vec(Tu32, 2) }, type: Tv2i }),
+        { kind: "If", cond: keep, then: seq(
+          let_(t, u("ShiftRight", rd(h), cu(4))),
+          let_(p, { kind: "NewVector", type: Tv2i, components: [
+            conv(u("BitAnd", rd(t), cu(mask)), Ti32),
+            conv(u("ShiftRight", rd(t), cu(shift)), Ti32),
+          ] }),
+          { kind: "If", cond: inside, then: seq(
+            set(pos, { kind: "NewVector", components: [ndc(px, comp(rd(tgt), 0)), { kind: "Neg", value: ndc(py, comp(rd(tgt), 1)), type: Tf32 }, cf(0), cf(1)], type: Tv4f }),
+            set(val, rd(words)),
+          ) },
+        ) },
+        { kind: "WriteOutput", name: outPosition.name, value: { kind: "Expr", value: rd(pos) } },
+        { kind: "WriteOutput", name: "_cs_out", value: { kind: "Expr", value: rd(val) } }),
+    };
+    const fsIn = varying();
+    const fs: EntryDef = {
+      name: COMPUTE_POINTS.fragment, stage: "fragment", inputs: [fsIn], arguments: [], returnType: Tvoid, decorations: [],
+      outputs: [{ name: "_cs_color", type: Tv4u, semantic: "_cs_color", decorations: [{ kind: "Location", value: 0 }] }],
+      body: { kind: "WriteOutput", name: "_cs_color", value: { kind: "Expr", value: input(fsIn) } },
+    };
+    return { types: [], values: [
+      { kind: "Uniform", uniforms: [
+        { name: COMPUTE_POINTS.dims, type: Tv4u, buffer: COMPUTE_POINTS.block },
+        { name: COMPUTE_POINTS.target, type: Tv4u, buffer: COMPUTE_POINTS.block },
+      ] },
+      ...Array.from({ length: lay.headers }, (_, i) => ({ kind: "Sampler", binding: { group: 0, slot: 1 + i }, name: `_cs_h${i}`, type: Tsmp })),
+      ...Array.from({ length: lay.values }, (_, i) => ({ kind: "Sampler", binding: { group: 0, slot: 1 + lay.headers + i }, name: `_cs_v${i}`, type: Tsmp })),
+      { kind: "Entry", entry: vs }, { kind: "Entry", entry: fs },
+    ] } as Module;
+  };
+
   const infos: ComputePointSite[] = drawn.map((what): ComputePointSite => {
-    if ("buffer" in what) return { target: what.buffer, kind: "buffer", points: 1, logged: true, deferred: true, runs: () => opts.maxDeferredWords! };
+    if ("buffer" in what) return { target: what.buffer, kind: "buffer", points: 1, logged: true, deferred: true, runs: () => limitOf(what.buffer) };
     const s = sites[what.write]!;
     return {
       target: s.target, kind: s.kind,
