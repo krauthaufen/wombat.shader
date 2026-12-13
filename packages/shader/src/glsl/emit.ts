@@ -75,6 +75,8 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
     structs: new Set(),
     outLocal: undefined,
     inputVarName: undefined,
+    builtinInputs: builtinMap(entry, "in"),
+    builtinOutputs: builtinMap(entry, "out"),
     bindings: {
       inputs: [],
       outputs: [],
@@ -87,6 +89,13 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   w.line("#version 300 es");
   if (entry.stage === "fragment") w.line("precision highp float;");
   if (entry.stage === "vertex") w.line("precision highp float;");
+  // Integers are mediump in a fragment shader unless said otherwise (32-bit
+  // arithmetic then silently is not), and only sampler2D / samplerCube have
+  // a default precision at all: every other sampler type must be given one.
+  w.line("precision highp int;");
+  const samplerTypes = new Set<string>();
+  for (const v of module.values) if (v.kind === "Sampler") samplerTypes.add(typeStr(v.type));
+  for (const t of samplerTypes) w.line(`precision highp ${t};`);
   w.blank();
 
   // Struct types referenced by anything we'll emit.
@@ -160,6 +169,46 @@ interface Ctx {
    * `out.X`).
    */
   inputVarName: string | undefined;
+  /** Entry parameters decorated `@builtin`: their name → the GLSL built-in read in its place. */
+  builtinInputs: Map<string, string>;
+  /** Entry outputs decorated `@builtin`: their name → the GLSL built-in written in its place. */
+  builtinOutputs: Map<string, string>;
+}
+
+// GLSL reserves every identifier that starts with `gl_`. An entry may name a
+// parameter so (`gl_Position` is the usual name of the position output), and
+// stage composition then makes it a FIELD of its state struct, which GLSL
+// refuses. Fields and members are emitted under a name that is free.
+function member(name: string): string {
+  return name.startsWith("gl_") ? `_${name}` : name;
+}
+
+/** The GLSL built-in a `@builtin` entry parameter is, by stage and direction. */
+function glslBuiltin(stage: EntryDef["stage"], direction: "in" | "out", semantic: string): string | undefined {
+  if (stage === "vertex") {
+    if (direction === "in") {
+      if (semantic === "vertex_index") return "uint(gl_VertexID)";
+      if (semantic === "instance_index") return "uint(gl_InstanceID)";
+    } else if (semantic === "position") return "gl_Position";
+  } else if (stage === "fragment") {
+    if (direction === "in") {
+      if (semantic === "position") return "gl_FragCoord";
+      if (semantic === "front_facing") return "gl_FrontFacing";
+    } else if (semantic === "frag_depth") return "gl_FragDepth";
+  }
+  return undefined;
+}
+
+function builtinMap(e: EntryDef, direction: "in" | "out"): Map<string, string> {
+  const out = new Map<string, string>();
+  const params = direction === "in" ? [...e.inputs, ...e.arguments] : e.outputs;
+  for (const p of params) {
+    const d = p.decorations.find((x) => x.kind === "Builtin");
+    if (d === undefined || d.kind !== "Builtin") continue;
+    const g = glslBuiltin(e.stage, direction, d.value);
+    if (g !== undefined) out.set(p.name, g);
+  }
+  return out;
 }
 
 function pickEntry(module: Module, entryName?: string): EntryDef {
@@ -209,7 +258,7 @@ function emitStructDecl(ctx: Ctx, t: { kind: "Struct"; name: string; fields: rea
   ctx.out.line(`struct ${t.name} {`);
   ctx.out.inc();
   for (const f of t.fields) {
-    ctx.out.line(`${typeStr(f.type)} ${f.name};`);
+    ctx.out.line(`${typeStr(f.type)} ${member(f.name)};`);
   }
   ctx.out.dec();
   ctx.out.line("};");
@@ -397,7 +446,7 @@ function emitStmt(ctx: Ctx, s: Stmt): void {
       return;
     case "WriteOutput": {
       const idx = s.index ? `[${expr(s.index)}]` : "";
-      const target = ctx.outLocal ? `${ctx.outLocal}.${s.name}` : s.name;
+      const target = ctx.outLocal ? `${ctx.outLocal}.${member(s.name)}` : (ctx.builtinOutputs.get(s.name) ?? s.name);
       ctx.out.line(`${target}${idx} = ${rexpr(s.value)};`);
       return;
     }
@@ -543,8 +592,8 @@ export function expr(e: Expr): string {
       // helper's local state struct (`out.X`). Outside, GLSL reads
       // the module-level `in X;` global, so a bare `X` is correct.
       const base = (e.scope === "Input" && currentCtx?.inputVarName)
-        ? `${currentCtx.inputVarName}.${e.name}`
-        : e.name;
+        ? `${currentCtx.inputVarName}.${member(e.name)}`
+        : (e.scope !== "Uniform" ? currentCtx?.builtinInputs.get(e.name) : undefined) ?? e.name;
       return e.index !== undefined ? `${base}[${expr(e.index)}]` : base;
     }
     case "Call":
@@ -669,7 +718,7 @@ export function expr(e: Expr): string {
     case "VecNeq":
       return `${VEC_BIN_FN[e.kind]}(${expr(e.lhs)}, ${expr(e.rhs)})`;
     case "Field":
-      return `${expr(e.target)}.${e.name}`;
+      return `${expr(e.target)}.${member(e.name)}`;
     case "Item":
       return `${expr(e.target)}[${expr(e.index)}]`;
     case "DebugPrintf":
@@ -683,7 +732,7 @@ export function lexpr(l: LExpr): string {
     case "LVar":
       return varRef(l.var);
     case "LField":
-      return `${lexpr(l.target)}.${l.name}`;
+      return `${lexpr(l.target)}.${member(l.name)}`;
     case "LItem":
       return `${lexpr(l.target)}[${expr(l.index)}]`;
     case "LSwizzle":
@@ -692,10 +741,10 @@ export function lexpr(l: LExpr): string {
       return `${lexpr(l.matrix)}[${expr(l.col)}][${expr(l.row)}]`;
     case "LInput": {
       const base = (l.scope === "Input" && currentCtx?.inputVarName)
-        ? `${currentCtx.inputVarName}.${l.name}`
+        ? `${currentCtx.inputVarName}.${member(l.name)}`
         : (l.scope === "Output" && currentCtx?.outLocal)
-          ? `${currentCtx.outLocal}.${l.name}`
-          : l.name;
+          ? `${currentCtx.outLocal}.${member(l.name)}`
+          : (l.scope === "Output" ? currentCtx?.builtinOutputs.get(l.name) : undefined) ?? l.name;
       return l.index !== undefined ? `${base}[${expr(l.index)}]` : base;
     }
   }
