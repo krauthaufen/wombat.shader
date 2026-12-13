@@ -2,8 +2,9 @@
 // write site, and the IR it needs (module variables, struct constructors,
 // bit casts).
 import { describe, expect, it } from "vitest";
+import { parseWgsl } from "@aardworx/wombat.shader/wgsl";
 import { parseShader } from "@aardworx/wombat.shader/frontend";
-import { stage } from "@aardworx/wombat.shader";
+import { stage, compileModule } from "@aardworx/wombat.shader";
 import { computeAsPoints, COMPUTE_POINTS } from "@aardworx/wombat.shader/passes";
 import type { Module, Type, ValueDef } from "@aardworx/wombat.shader/ir";
 
@@ -129,5 +130,40 @@ describe("computeAsPoints: a storage buffer that is one struct", () => {
       const glsl = compileModule(points.module(k, 16), { target: "glsl" });
       expect(glsl.stages.length).toBe(2);
     }
+  });
+});
+
+describe("computeAsPoints: deferred buffers", () => {
+  const src = `
+struct P { n: u32 };
+@group(0) @binding(0) var<uniform> params: P;
+@group(0) @binding(1) var<storage, read_write> heap: array<f32>;
+@group(0) @binding(2) var<storage, read> recs: array<u32>;
+fn store(at: u32, v: vec4<f32>) {
+  heap[at] = v.x; heap[at + 1u] = v.y; heap[at + 2u] = v.z; heap[at + 3u] = v.w;
+}
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= params.n) { return; }
+  let a = recs[gid.x * 2u];
+  let o = recs[gid.x * 2u + 1u];
+  store(o, vec4<f32>(heap[a], heap[a + 1u], heap[a + 2u], heap[a + 3u]) * 2.0);
+}`;
+  it("a write inside a function needs maxDeferredWords", () => {
+    expect(() => computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12 })).toThrow(/maxDeferredWords/);
+  });
+  it("one deferred site; log pass and scatter pass emit GLSL", () => {
+    const p = computeAsPoints(parseWgsl(src, { entryPoints: ["main"] }), { widthLog2: 12, maxDeferredWords: 4 });
+    expect(p.sites.length).toBe(1);
+    expect(p.sites[0]!.deferred).toBe(true);
+    const log = compileModule(p.module(0, 16, 2), { target: "glsl" });
+    const fs = log.stages.find((s) => s.stage === "fragment")!.source;
+    expect(fs).toContain("gl_FragCoord");
+    expect(fs).toContain("_cs_o3");
+    const sc = compileModule(p.scatter(), { target: "glsl" });
+    const vs = sc.stages.find((s) => s.stage === "vertex")!.source;
+    expect(vs).toContain("_cs_sa");
+    expect(vs).toContain("texelFetch");
+    if (process.env.SHOW) console.log(fs, vs);
   });
 });

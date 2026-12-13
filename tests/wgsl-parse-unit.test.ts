@@ -421,7 +421,6 @@ describe("parseWgsl: textures and samplers", () => {
     expect(() => glsl(fs("return textureSample(a, s, uv, 1);", "@group(1) @binding(0) var a: texture_2d_array<f32>;"))).toThrow(/array texture "a"/);
     expect(() => glsl(fs("return vec4<f32>(f32(textureNumLevels(t)));"))).toThrow(/"textureNumLevels" has no GLSL ES 3\.00 form/);
     expect(() => glsl(fs("return textureGather(0, t, s, uv);"))).toThrow(/textureGather/);
-    expect(() => glsl(fs("return vec4<f32>(fma(uv.x, uv.y, 1.0));"))).toThrow(/"fma" has no GLSL ES 3\.00 form/);
     expect(() => glsl(`
       @group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
       @compute @workgroup_size(1) fn main() { atomicStore(&a[0], 1u); }`)).toThrow(/atomic/);

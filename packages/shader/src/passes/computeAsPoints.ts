@@ -34,7 +34,23 @@
 //   - What another invocation writes in the same dispatch is never seen
 //     (in WGSL that is a data race).
 //
-// Not possible: atomics; writes in functions other than the entry.
+// DEFERRED buffers. A write inside a function other than the entry is not
+// a site of its own (a function is called from many places, any number of
+// times). A buffer written so is drawn in two steps instead, and so are
+// all its writes:
+//
+//   - the LOG pass: a fragment kernel over scratch textures. A fragment
+//     is (invocation, page); it runs the body, which keeps every write to
+//     the buffer in the log, and puts out the page's entries: `pairs`
+//     pairs of colour outputs, four addresses and their four words.
+//   - the SCATTER pass (`scatter()`, the same module for every shader): a
+//     point an entry, put on the texel its address names.
+//
+// The host says how many words an invocation may write to such a buffer
+// (`maxDeferredWords`). Nothing is copied for it: the log pass reads the
+// buffer itself, the scatter pass only the scratch textures.
+//
+// Not possible: atomics; `textureStore` in functions other than the entry.
 
 import type {
   EntryDef, EntryParameter, Expr, FunctionRef, FunctionSignature, Module, Stmt, Type, TypeDef,
@@ -54,6 +70,11 @@ export interface ComputePointsOptions {
    * cannot be told from the loops' bounds.
    */
   readonly maxLoopWrites?: number;
+  /**
+   * The most words an invocation writes to a buffer that is written inside
+   * functions other than the entry (a deferred buffer, see above).
+   */
+  readonly maxDeferredWords?: number;
   /** Name used in messages. */
   readonly label?: string;
 }
@@ -68,6 +89,12 @@ export interface ComputePointSite {
   readonly points: number;
   /** Its writes are kept in the log (the invocation may read them back). */
   readonly logged: boolean;
+  /**
+   * All the writes to a deferred buffer: `module` is its log pass (a
+   * triangle, the fragment stage is the kernel), `ComputePoints.scatter` puts
+   * the log into the buffer. `runs`: the words an invocation may write.
+   */
+  readonly deferred?: boolean;
   /** How often the site may run an invocation, given the uniforms' values. */
   runs(uniform: (name: string) => unknown): number;
 }
@@ -83,15 +110,29 @@ export interface ComputePoints {
    * many words the log of a buffer holds (the words one invocation may
    * write to it).
    */
-  module(site: number, logWords: number): Module;
+  module(site: number, logWords: number, pairs?: number): Module;
+  /**
+   * The scatter pass of a deferred site: vertex `4 * f + c` is word c of
+   * fragment f of one pair of the log pass's outputs (`COMPUTE_POINTS.scatterAddr`,
+   * `.scatterVal`, textures of the same size). `_cs_tgt`: xy the size of
+   * the buffer's texture, z its words a texel (1 or 4), w the component
+   * this draw keeps when there are four (drawn once for every component,
+   * with only that one written).
+   */
+  scatter(): Module;
 }
 
 /** Names the host needs: the uniforms it fills in, the entries. */
 export const COMPUTE_POINTS = {
   /** uniform vec4<u32>: xyz = invocations along x, y, z (workgroups × workgroup size). */
   dims: "_cs_dims",
-  /** uniform vec4<u32>: xy = size in texels of the texture drawn into. */
+  /**
+   * uniform vec4<u32>: xy = size in texels of the texture drawn into. A log
+   * pass: z = pages (fragments) an invocation. A scatter pass: see `scatter`.
+   */
   target: "_cs_tgt",
+  scatterAddr: "_cs_sa",
+  scatterVal: "_cs_sv",
   block: "CsParams",
   vertex: "_cs_vs",
   fragment: "_cs_fs",
@@ -481,7 +522,9 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     return undefined;
   };
 
+  // every write, in the order `lower` meets them (the entry's first)
   const sites: Site[] = [];
+  let entryWrites = 0;
   // buffers a read of which may follow a write of the same invocation
   const logged = new Set<string>();
   const writtenIn = (loop: Node, buffer: string): boolean => {
@@ -515,7 +558,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
         if (b === undefined) return undefined;
         const place = loadPlace(n, again);
         if (place === undefined) return undefined; // (an item of a loaded vector or matrix: its target is the place)
-        if (k < 0 && (writtenSoFar.has(b) || (loops.length > 0 && writtenIn(loops[0], b)))) logged.add(b);
+        if (k === -1 && (writtenSoFar.has(b) || (loops.length > 0 && writtenIn(loops[0], b)))) logged.add(b);
         return loadValue(place.type, place.base, word(b));
       },
       post(n, loops) {
@@ -533,7 +576,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
             const i = next++;
             writtenSoFar.add(place.name);
             const site: Site = { target: place.name, kind: "buffer", type: place.type, loops, words: place.words };
-            if (k < 0) sites.push(site);
+            if (k === -1) sites.push(site);
             const log = logged.has(place.name);
             if (i !== k && !log) return { kind: "Nop" };
             // the word the place starts at; -1 for an index below zero
@@ -557,7 +600,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
             }
             const i = next++;
             const site: Site = { target: tex.name, kind: "texture", type: c.args[2].type, loops, words: [] };
-            if (k < 0) sites.push(site);
+            if (k === -1) sites.push(site);
             if (i !== k) return { kind: "Nop" };
             return emit(loops, c.args[2], conv2i(c.args[1]), site);
           }
@@ -577,7 +620,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     const body = rewrite(entry.body, r) as Stmt;
     const inEntry = next;
     const others = values.filter((v) => v.kind === "Function" || v.kind === "Constant").map((v) => rewrite(v, r) as ValueDef);
-    if (next !== inEntry) throw new Error(`${name}: writes inside functions other than the entry cannot be drawn`);
+    if (k === -1) entryWrites = inEntry;
     visit([body, others], (n) => {
       if (n.kind === "LVar" && buffers.has(n.var.name)) throw new Error(`${name}: this use of storage buffer "${n.var.name}" cannot be drawn`);
     });
@@ -598,6 +641,21 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
   };
   const conv2i = (e: Expr): Expr => e.type.kind === "Vector" && isInt(e.type.element, true) ? e : { kind: "Convert", value: e, type: Tv2i };
   lower(-1);
+  // buffers written inside other functions: deferred, all their writes logged
+  const deferred = new Set<string>();
+  sites.forEach((s, i) => {
+    if (i < entryWrites) return;
+    if (s.kind === "texture") throw new Error(`${name}: textureStore inside functions other than the entry cannot be drawn ("${s.target}")`);
+    deferred.add(s.target);
+  });
+  if (deferred.size > 0 && opts.maxDeferredWords === undefined) {
+    throw new Error(`${name}: storage buffer "${[...deferred][0]}" is written inside a function other than the entry; pass maxDeferredWords (the words an invocation may write to it)`);
+  }
+  for (const b of deferred) logged.add(b);
+  // what the host draws: a write each, and each deferred buffer once
+  const drawn: ({ write: number } | { buffer: string })[] = [];
+  sites.forEach((s, i) => { if (!deferred.has(s.target)) drawn.push({ write: i }); });
+  for (const b of deferred) drawn.push({ buffer: b });
 
   // the entry's constants, for the loops' bounds (a name declared twice is left out)
   const consts = new Map<string, Node>();
@@ -626,9 +684,12 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
 
   const shift = opts.widthLog2, mask = ((1 << shift) - 1) >>> 0;
 
-  const build = (k: number, cap: number): Module => {
+  const build = (which: number, cap: number, pairs = 1): Module => {
+    const what = drawn[which]!;
+    const k = "write" in what ? what.write : -2;
     const { body, others, site, usedBuffers, usedTextures, usedBuiltins } = lower(k);
-    const s = site!;
+    // (a log pass has no site of its own: a stand-in, never drawn)
+    const s: Site = site ?? { target: (what as { buffer: string }).buffer, kind: "buffer", type: Tu32, loops: [], words: [] };
     const points = s.kind === "buffer" ? s.words.length : 1;
     const sampled = s.kind === "texture" ? sampledOf((stexs.get(s.target)!.type as { format: string }).format) : Tu32;
     const Tout = Vec(sampled, 4);
@@ -670,7 +731,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
         { kind: "ReturnValue", value: { kind: "Item", target: { kind: "ReadInput", scope: "Uniform", name: l.b, type: Twords }, index: rd(w), type: Tu32 } },
       ) });
     }
-    out.push(...others);
+    // (ahead of the shader's functions: a deferred buffer's are called from there)
     // a logged site appends its words
     sites.forEach((st, i) => {
       if (!logged.has(st.target)) return;
@@ -685,6 +746,7 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
         }))),
       } });
     });
+    out.push(...others);
     const bodyRef: FunctionRef = { id: "_cs_body", signature: { name: "_cs_body", returnType: Tvoid, parameters: [] }, pure: false };
     out.push({ kind: "Function", signature: bodyRef.signature, attributes: ["no_inline"], body });
 
@@ -705,13 +767,80 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     const pos = mvar("pos", Tv4f), val = mvar("val", Tout), p: Var = { name: "p", type: Tv2i, mutable: false };
     const tgt: Var = { name: "tgt", type: Tv2i, mutable: false };
     const dx = comp(rd(d), 0), dy = comp(rd(d), 1);
-    const head: Stmt[] = [
-      let_(id, input(inVertex)),
+    const idOf = (first: Expr): Stmt[] => [
+      let_(id, first),
       let_(d, swz(uniform(COMPUTE_POINTS.dims), ["x", "y", "z"], Tv3u)),
       let_(wgv, vec3u(cu(wg[0]), cu(wg[1]), cu(wg[2]))),
       let_(gid, vec3u(bin("Mod", rd(id), dx), bin("Mod", bin("Div", rd(id), dx), dy), bin("Div", rd(id), bin("Mul", dx, dy)))),
       let_(lid, bin("Mod", rd(gid), rd(wgv))),
     ];
+    const types = (): TypeDef[] => {
+      // struct types that only a buffer names
+      const ts: TypeDef[] = [...module.types];
+      const declare = (t: Type): void => {
+        if (t.kind === "Array") declare(t.element);
+        else if (t.kind === "Struct") {
+          for (const f of t.fields) declare(f.type);
+          if (!ts.some((x) => x.kind === "Struct" && x.name === t.name)) ts.push(t);
+        }
+      };
+      for (const b of buffers.values()) declare(b.layout);
+      return ts;
+    };
+    if (k === -2) {
+      // The log pass: a triangle over the scratch textures; fragment (x, y) is
+      // page `f % pages` of invocation `f / pages`, f = y * width + x.
+      const l = logs.find((x) => x.b === s.target)!;
+      const inFrag: EntryParameter = { name: "_cs_fc", type: Tv4f, semantic: "position", decorations: [{ kind: "Builtin", value: "position" }] };
+      const f: Var = { name: "f", type: Tu32, mutable: false }, pages: Var = { name: "pages", type: Tu32, mutable: false };
+      const first: Var = { name: "first", type: Ti32, mutable: false };
+      const tgtU = uniform(COMPUTE_POINTS.target);
+      const fcI = (i: number): Expr => conv(conv(comp(input(inFrag), i), Ti32), Tu32);
+      const head: Stmt[] = [
+        let_(pages, comp(tgtU, 2)),
+        let_(f, bin("Add", bin("Mul", fcI(1), comp(tgtU, 0)), fcI(0))),
+        ...idOf(bin("Div", rd(f), rd(pages))),
+      ];
+      if (usedBuiltins.has("global_invocation_id")) head.push(set(builtins.global_invocation_id!, rd(gid)));
+      if (usedBuiltins.has("local_invocation_id")) head.push(set(builtins.local_invocation_id!, rd(lid)));
+      if (usedBuiltins.has("workgroup_id")) head.push(set(builtins.workgroup_id!, bin("Div", rd(gid), rd(wgv))));
+      if (usedBuiltins.has("num_workgroups")) head.push(set(builtins.num_workgroups!, bin("Div", rd(d), rd(wgv))));
+      if (usedBuiltins.has("local_invocation_index")) {
+        head.push(set(builtins.local_invocation_index!, bin("Add", bin("Add", comp(rd(lid), 0), bin("Mul", comp(rd(lid), 1), cu(wg[0]))), bin("Mul", comp(rd(lid), 2), cu(wg[0] * wg[1])))));
+      }
+      head.push(
+        set(vN, ci(0)), set(vK, ci(-1)), set(vOn, cb(false)),
+        ...logs.map((x) => set(x.n, ci(0))),
+        { kind: "If", cond: cmp("Lt", rd(id), bin("Mul", bin("Mul", dx, dy), comp(rd(d), 2))), then: { kind: "Expression", value: { kind: "Call", fn: bodyRef, args: [], type: Tvoid } } },
+        let_(first, bin("Mul", conv(bin("Mod", rd(f), rd(pages)), Ti32), ci(4 * pairs))),
+      );
+      const outputs: EntryParameter[] = [];
+      for (let i = 0; i < pairs; i++) {
+        const e = (c: number): Expr => bin("Add", rd(first), ci(4 * i + c));
+        const item = (arr: Var, c: number): Expr => ({ kind: "Item", target: rd(arr), index: e(c), type: Tu32 });
+        const live = (c: number): Expr => cmp("Lt", e(c), rd(l.n));
+        const quad = (g: (c: number) => Expr): Expr => ({ kind: "NewVector", components: [0, 1, 2, 3].map(g), type: Tv4u });
+        const oa = `_cs_o${2 * i}`, ov = `_cs_o${2 * i + 1}`;
+        outputs.push(
+          { name: oa, type: Tv4u, semantic: oa, decorations: [{ kind: "Location", value: 2 * i }] },
+          { name: ov, type: Tv4u, semantic: ov, decorations: [{ kind: "Location", value: 2 * i + 1 }] });
+        head.push(
+          { kind: "WriteOutput", name: oa, value: { kind: "Expr", value: quad((c) => ({ kind: "Conditional", cond: live(c), ifTrue: item(l.at, c), ifFalse: cu(0xffffffff), type: Tu32 })) } },
+          { kind: "WriteOutput", name: ov, value: { kind: "Expr", value: quad((c) => ({ kind: "Conditional", cond: live(c), ifTrue: item(l.val, c), ifFalse: cu(0), type: Tu32 })) } });
+      }
+      const corner = (n: number): Expr => ({ kind: "Conditional", cond: cmp("Eq", input(inVertex), cu(n)), ifTrue: cf(3), ifFalse: cf(-1), type: Tf32 });
+      const tri: EntryDef = {
+        name: COMPUTE_POINTS.vertex, stage: "vertex", inputs: [inVertex], outputs: [outPosition], arguments: [], returnType: Tvoid, decorations: [],
+        body: { kind: "WriteOutput", name: outPosition.name, value: { kind: "Expr", value: { kind: "NewVector", components: [corner(1), corner(2), cf(0), cf(1)], type: Tv4f } } },
+      };
+      const kernel: EntryDef = {
+        name: COMPUTE_POINTS.fragment, stage: "fragment", inputs: [inFrag], arguments: [], returnType: Tvoid, decorations: [],
+        outputs, body: seq(...head),
+      };
+      out.push({ kind: "Entry", entry: tri }, { kind: "Entry", entry: kernel });
+      return { ...module, types: types(), values: out };
+    }
+    const head: Stmt[] = idOf(input(inVertex));
     if (usedBuiltins.has("global_invocation_id")) head.push(set(builtins.global_invocation_id!, rd(gid)));
     if (usedBuiltins.has("local_invocation_id")) head.push(set(builtins.local_invocation_id!, rd(lid)));
     if (usedBuiltins.has("workgroup_id")) head.push(set(builtins.workgroup_id!, bin("Div", rd(gid), rd(wgv))));
@@ -770,26 +899,86 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     };
     out.push({ kind: "Entry", entry: vs }, { kind: "Entry", entry: fs });
 
-    // struct types that only a buffer names
-    const types: TypeDef[] = [...module.types];
-    const declare = (t: Type): void => {
-      if (t.kind === "Array") declare(t.element);
-      else if (t.kind === "Struct") {
-        for (const f of t.fields) declare(f.type);
-        if (!types.some((x) => x.kind === "Struct" && x.name === t.name)) types.push(t);
-      }
-    };
-    for (const b of buffers.values()) declare(b.layout);
-    return { ...module, types, values: out };
+    return { ...module, types: types(), values: out };
   };
 
-  const infos: ComputePointSite[] = sites.map((s) => ({
-    target: s.target, kind: s.kind,
-    ...(s.kind === "texture" ? { format: (stexs.get(s.target)?.type as { format: string } | undefined)?.format ?? "" } : {}),
-    points: s.kind === "buffer" ? s.words.length : 1,
-    logged: logged.has(s.target),
-    runs: runsOf(s),
-  }));
+  const scatter = (): Module => {
+    const Tsmp: Type = { kind: "Sampler", target: "2D", sampled: Tu32 as never, comparison: false };
+    const smp = (n: string): Expr => ({ kind: "ReadInput", scope: "Uniform", name: n, type: Tsmp });
+    const inVertex: EntryParameter = { name: "_cs_vid", type: Tu32, semantic: "vertex_index", decorations: [{ kind: "Builtin", value: "vertex_index" }] };
+    const outPosition: EntryParameter = { name: "gl_Position", type: Tv4f, semantic: "Positions", decorations: [{ kind: "Builtin", value: "position" }] };
+    const varying = (): EntryParameter => ({ name: "_cs_out", type: Tv4u, semantic: "_cs_out", decorations: [{ kind: "Location", value: 0 }, { kind: "Interpolation", mode: "flat" }] });
+    const input = (q: EntryParameter): Expr => ({ kind: "ReadInput", scope: "Input", name: q.name, type: q.type });
+    const tgtU: Expr = { kind: "ReadInput", scope: "Uniform", name: COMPUTE_POINTS.target, type: Tv4u };
+    const f: Var = { name: "f", type: Tu32, mutable: false }, c: Var = { name: "c", type: Ti32, mutable: false };
+    const ws: Var = { name: "ws", type: Tu32, mutable: false }, at: Var = { name: "at", type: Tv2i, mutable: false };
+    const w: Var = { name: "w", type: Tu32, mutable: false }, bits: Var = { name: "bits", type: Tu32, mutable: false };
+    const t: Var = { name: "t", type: Tu32, mutable: false }, p: Var = { name: "p", type: Tv2i, mutable: false };
+    const tgt: Var = { name: "tgt", type: Tv2i, mutable: false };
+    const pos = mvar("pos", Tv4f), val = mvar("val", Tv4u);
+    const fetch = (n: string): Expr => ({
+      kind: "VecItem", index: rd(c), type: Tu32,
+      value: { kind: "CallIntrinsic", op: lookupIntrinsic("texelFetch")!, args: [smp(n), rd(at), ci(0)], type: Tv4u },
+    });
+    const wide = cmp("Eq", comp(tgtU, 2), cu(4));
+    const px = comp(rd(p), 0), py = comp(rd(p), 1);
+    const inside = and(cmp("Lt", px, comp(rd(tgt), 0)), cmp("Lt", py, comp(rd(tgt), 1)));
+    const ndc = (v: Expr, size: Expr): Expr => bin("Sub", bin("Mul", bin("Div", bin("Add", conv(v, Tf32), cf(0.5)), conv(size, Tf32)), cf(2)), cf(1));
+    const mine: Expr = { kind: "Or", lhs: { kind: "Not", value: wide, type: Tbool }, rhs: cmp("Eq", { kind: "BitAnd", lhs: rd(w), rhs: cu(3), type: Tu32 }, comp(tgtU, 3)), type: Tbool };
+    const vs: EntryDef = {
+      name: COMPUTE_POINTS.vertex, stage: "vertex", inputs: [inVertex], outputs: [outPosition, varying()], arguments: [], returnType: Tvoid, decorations: [],
+      body: seq(
+        let_(f, bin("Div", input(inVertex), cu(4))),
+        let_(c, conv(bin("Mod", input(inVertex), cu(4)), Ti32)),
+        let_(ws, conv(comp({ kind: "CallIntrinsic", op: lookupIntrinsic("textureSize")!, args: [smp(COMPUTE_POINTS.scatterAddr), ci(0)], type: Tv2i }, 0), Tu32)),
+        let_(at, { kind: "NewVector", components: [conv(bin("Mod", rd(f), rd(ws)), Ti32), conv(bin("Div", rd(f), rd(ws)), Ti32)], type: Tv2i }),
+        let_(w, fetch(COMPUTE_POINTS.scatterAddr)),
+        let_(bits, fetch(COMPUTE_POINTS.scatterVal)),
+        { kind: "Declare", var: pos, init: { kind: "Expr", value: { kind: "NewVector", components: [cf(2), cf(2), cf(2), cf(1)], type: Tv4f } } },
+        { kind: "Declare", var: val, init: { kind: "Expr", value: zero(Tv4u) } },
+        let_(tgt, { kind: "Convert", value: { kind: "VecSwizzle", value: tgtU, comps: ["x", "y"], type: Vec(Tu32, 2) }, type: Tv2i }),
+        { kind: "If", cond: and({ kind: "Neq", lhs: rd(w), rhs: cu(0xffffffff), type: Tbool }, mine), then: seq(
+          let_(t, { kind: "Conditional", cond: wide, ifTrue: { kind: "ShiftRight", lhs: rd(w), rhs: cu(2), type: Tu32 }, ifFalse: rd(w), type: Tu32 }),
+          let_(p, { kind: "NewVector", type: Tv2i, components: [
+            conv({ kind: "BitAnd", lhs: rd(t), rhs: cu(mask), type: Tu32 }, Ti32),
+            conv({ kind: "ShiftRight", lhs: rd(t), rhs: cu(shift), type: Tu32 }, Ti32),
+          ] }),
+          { kind: "If", cond: inside, then: seq(
+            set(pos, { kind: "NewVector", components: [ndc(px, comp(rd(tgt), 0)), { kind: "Neg", value: ndc(py, comp(rd(tgt), 1)), type: Tf32 }, cf(0), cf(1)], type: Tv4f }),
+            set(val, { kind: "NewVector", components: [rd(bits)], type: Tv4u }),
+          ) },
+        ) },
+        { kind: "WriteOutput", name: outPosition.name, value: { kind: "Expr", value: rd(pos) } },
+        { kind: "WriteOutput", name: "_cs_out", value: { kind: "Expr", value: rd(val) } }),
+    };
+    const fsIn = varying();
+    const fs: EntryDef = {
+      name: COMPUTE_POINTS.fragment, stage: "fragment", inputs: [fsIn], arguments: [], returnType: Tvoid, decorations: [],
+      outputs: [{ name: "_cs_color", type: Tv4u, semantic: "_cs_color", decorations: [{ kind: "Location", value: 0 }] }],
+      body: { kind: "WriteOutput", name: "_cs_color", value: { kind: "Expr", value: input(fsIn) } },
+    };
+    return { types: [], values: [
+      { kind: "Uniform", uniforms: [
+        { name: COMPUTE_POINTS.dims, type: Tv4u, buffer: COMPUTE_POINTS.block },
+        { name: COMPUTE_POINTS.target, type: Tv4u, buffer: COMPUTE_POINTS.block },
+      ] },
+      { kind: "Sampler", binding: { group: 0, slot: 1 }, name: COMPUTE_POINTS.scatterAddr, type: Tsmp },
+      { kind: "Sampler", binding: { group: 0, slot: 2 }, name: COMPUTE_POINTS.scatterVal, type: Tsmp },
+      { kind: "Entry", entry: vs }, { kind: "Entry", entry: fs },
+    ] } as Module;
+  };
+
+  const infos: ComputePointSite[] = drawn.map((what): ComputePointSite => {
+    if ("buffer" in what) return { target: what.buffer, kind: "buffer", points: 1, logged: true, deferred: true, runs: () => opts.maxDeferredWords! };
+    const s = sites[what.write]!;
+    return {
+      target: s.target, kind: s.kind,
+      ...(s.kind === "texture" ? { format: (stexs.get(s.target)?.type as { format: string } | undefined)?.format ?? "" } : {}),
+      points: s.kind === "buffer" ? s.words.length : 1,
+      logged: logged.has(s.target),
+      runs: runsOf(s),
+    };
+  });
   for (const s of infos) if (s.kind === "texture" && !stexs.has(s.target)) throw new Error(`${name}: "${s.target}" is not a storage texture`);
-  return { sites: infos, workgroupSize: wg, logged: [...logged], module: build };
+  return { sites: infos, workgroupSize: wg, logged: [...logged], module: build, scatter };
 }

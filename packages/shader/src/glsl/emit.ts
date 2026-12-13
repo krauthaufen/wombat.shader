@@ -823,6 +823,12 @@ export function expr(e: Expr): string {
       if (e.op.emit.glsl === "textureSize" && e.args.length === 1) {
         return `textureSize(${expr(e.args[0]!)}, 0)`;
       }
+      // GLSL ES 3.00 has no fma(): the product and the sum, not fused. (An
+      // error-free transform that names fma for exactness of `1 * s - a`
+      // gets the same number: 1 * s is exact.)
+      if (e.op.name === "fma" && e.args.length === 3) {
+        return `((${expr(e.args[0]!)}) * (${expr(e.args[1]!)}) + (${expr(e.args[2]!)}))`;
+      }
       if (e.op.emit.glsl === "") {
         throw new Error(`emitGlsl: "${e.op.name}" has no GLSL ES 3.00 form. Use the WGSL/WebGPU target.`);
       }

@@ -36,9 +36,6 @@ const NO_POINTS: Record<string, RegExp> = {
   "gridFill.CLEAR_WGSL": /AtomicU32/,
   "partition.PARTITION_HISTOGRAM_WGSL": /AtomicU32/,
   "partition.PARTITION_SCATTER_WGSL": /AtomicU32/,
-  // writes in helper functions
-  "atlasMipGutterKernel.WGSL": /writes inside functions other than the entry/,
-  "derivedUniforms.uberKernel": /writes inside functions other than the entry/,
   // texture_multisampled_2d has no form in GLSL ES 3.00
   "pickResolveCompute.ms4": /multisampled texture "srcMS"/,
 };
@@ -129,7 +126,7 @@ describe("parseWgsl: the corpus", () => {
           continue;
         }
         const points = (): number => {
-          const p = computeAsPoints(g.module, { widthLog2: 12, maxLoopWrites: 64 });
+          const p = computeAsPoints(g.module, { widthLog2: 12, maxLoopWrites: 64, maxDeferredWords: 32 });
           for (let k = 0; k < p.sites.length; k++) {
             const c = compileModule(p.module(k, 16), { target: "glsl" });
             expect(c.stages.map((s) => s.stage)).toEqual(["vertex", "fragment"]);
