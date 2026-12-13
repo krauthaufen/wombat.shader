@@ -70,6 +70,22 @@ export function pruneToStage(module: Module, stage: Stage): Module {
     });
   }
 
+  // Names the kept code reads or writes: a module variable nothing names is another stage's.
+  const named = new Set<string>();
+  const collect = (n: unknown): void => {
+    if (Array.isArray(n)) { for (const c of n) collect(c); return; }
+    if (n === null || typeof n !== "object") return;
+    const o = n as { kind?: unknown; var?: { name?: unknown } };
+    if ((o.kind === "Var" || o.kind === "LVar") && typeof o.var?.name === "string") named.add(o.var.name);
+    for (const k of Object.keys(o)) if (k !== "span" && k !== "type") collect((o as Record<string, unknown>)[k]);
+  };
+  if (module.values.some((v) => v.kind === "Variable")) {
+    for (const v of module.values) {
+      if (v.kind === "Entry" && v.entry.stage === stage) collect(v.entry.body);
+      else if (v.kind === "Function" && live.has(v.signature.name)) collect(v.body);
+    }
+  }
+
   const values: ValueDef[] = [];
   for (const v of module.values) {
     if (v.kind === "Entry") {
@@ -78,6 +94,9 @@ export function pruneToStage(module: Module, stage: Stage): Module {
     } else if (v.kind === "Function") {
       if (live.has(v.signature.name)) values.push(v);
       // else drop (unreachable helper)
+    } else if (v.kind === "Variable") {
+      if (named.has(v.name)) values.push(v);
+      // else drop (a variable of another stage)
     } else {
       values.push(v);
     }

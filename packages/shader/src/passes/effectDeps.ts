@@ -398,6 +398,15 @@ function visitExprChildren(e: Expr, visit: (x: Expr) => void): void {
     case "NewVector":
       for (const a of e.components) visit(a);
       return;
+    case "NewStruct":
+      for (const a of e.fields) visit(a);
+      return;
+    case "NewArray":
+      for (const a of e.elements) visit(a);
+      return;
+    case "Bitcast":
+      visit(e.value);
+      return;
     case "NewMatrix":
       for (const a of e.elements) visit(a);
       return;

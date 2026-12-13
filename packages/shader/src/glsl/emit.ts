@@ -112,12 +112,24 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
       emitStructDecl(ctx, t);
     }
   }
-  // ... and those only a storage buffer's element type names (inner ones first).
+  // ... and those only a declaration or the code names (a storage buffer's
+  // element type, a variable's, a constructor's), inner ones first.
   const declare = (t: Type): void => {
     if (t.kind === "Array") declare(t.element);
     else if (t.kind === "Struct") { for (const f of t.fields) declare(f.type); emitStructDecl(ctx, t); }
   };
   for (const t of ctx.storage.values()) declare(t);
+  const scan = (n: unknown): void => {
+    if (Array.isArray(n)) { for (const c of n) scan(c); return; }
+    if (n === null || typeof n !== "object") return;
+    const o = n as Record<string, unknown>;
+    if (o.kind === "Struct" && typeof o.name === "string" && Array.isArray(o.fields)) { declare(o as unknown as Type); return; }
+    for (const k of Object.keys(o)) if (k !== "span") scan(o[k]);
+  };
+  for (const v of module.values) {
+    if (v.kind === "Function" || v.kind === "Variable" || v.kind === "Constant") scan(v);
+    else if (v.kind === "Entry" && v.entry.name === entry.name) scan(v.entry);
+  }
   if (ctx.structs.size > 0) w.blank();
 
   // Uniforms / samplers — only for the chosen entry's surface area.
@@ -130,6 +142,15 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
 
   // Entry inputs / outputs as `in`/`out` globals.
   emitEntryIO(ctx, entry);
+
+  // Module-scope variables, one an invocation.
+  const variables = new Set<string>();
+  for (const v of module.values) {
+    if (v.kind !== "Variable" || variables.has(v.name)) continue;
+    variables.add(v.name);
+    w.line(`${typeStr(v.varType)} ${v.name}${v.init ? ` = ${expr(v.init)}` : ""};`);
+  }
+  if (variables.size > 0) w.blank();
 
   // User functions — emit any FunctionDef preceding `main`.
   for (const v of module.values) {
@@ -839,6 +860,19 @@ export function expr(e: Expr): string {
       return `${expr(e.matrix)}[${expr(e.col)}]`;
     case "NewVector":
       return `${typeStr(e.type)}(${e.components.map(expr).join(", ")})`;
+    case "NewStruct":
+      return `${typeStr(e.type)}(${e.fields.map(expr).join(", ")})`;
+    case "NewArray":
+      return `${typeStr(e.type)}(${e.elements.map(expr).join(", ")})`;
+    case "Bitcast": {
+      const scalar = (t: Type): Type => t.kind === "Vector" ? t.element : t;
+      const from = scalar(e.value.type), to = scalar(e.type);
+      const v = expr(e.value);
+      if (from.kind === "Float" && to.kind === "Int") return `${to.signed ? "floatBitsToInt" : "floatBitsToUint"}(${v})`;
+      if (from.kind === "Int" && to.kind === "Float") return `${from.signed ? "intBitsToFloat" : "uintBitsToFloat"}(${v})`;
+      if (from.kind === "Int" && to.kind === "Int" && from.signed !== to.signed) return `${typeStr(e.type)}(${v})`;
+      return v;
+    }
     case "NewMatrix":
       return `${typeStr(e.type)}(${e.elements.map(expr).join(", ")})`;
     case "MatrixFromRows":

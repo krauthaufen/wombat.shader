@@ -217,6 +217,15 @@ export function emitWgsl(module: Module, entryName?: string): EmitResult {
   }
   if (constants.size > 0) w.blank();
 
+  // Module-scope variables, one an invocation.
+  const variables = new Set<string>();
+  for (const v of module.values) {
+    if (v.kind !== "Variable" || variables.has(v.name)) continue;
+    variables.add(v.name);
+    w.line(`var<private> ${safeName(v.name)}: ${typeStr(v.varType)}${v.init ? ` = ${expr(v.init)}` : ""};`);
+  }
+  if (variables.size > 0) w.blank();
+
   // Synthetic input/output structs for the chosen entry.
   const ioInfo = emitEntryStructs(ctx, entry);
 
@@ -450,6 +459,7 @@ function collectStructs(module: Module): StructDef[] {
       case "StorageBuffer": visitType(v.layout); break;
       case "Uniform": for (const u of v.uniforms) visitType(u.type); break;
       case "Constant": visitType(v.varType); break;
+      case "Variable": visitType(v.varType); break;
       case "Function":
         visitType(v.signature.returnType);
         for (const p of v.signature.parameters) visitType(p.type);
@@ -1065,6 +1075,12 @@ export function expr(e: Expr): string {
       return `${expr(e.matrix)}[${expr(e.col)}]`;
     case "NewVector":
       return `${typeStr(e.type)}(${e.components.map(expr).join(", ")})`;
+    case "NewStruct":
+      return `${typeStr(e.type)}(${e.fields.map(expr).join(", ")})`;
+    case "NewArray":
+      return `${typeStr(e.type)}(${e.elements.map(expr).join(", ")})`;
+    case "Bitcast":
+      return `bitcast<${typeStr(e.type)}>(${expr(e.value)})`;
     case "NewMatrix":
       return `${typeStr(e.type)}(${e.elements.map(expr).join(", ")})`;
     case "MatrixFromRows":

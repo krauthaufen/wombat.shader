@@ -283,6 +283,12 @@ function canonical(e: Expr): unknown {
       return ["MatrixCol", canonical(e.matrix), canonical(e.col)];
     case "NewVector":
       return ["NewVector", e.components.map(canonical)];
+    case "NewStruct":
+      return ["NewStruct", e.fields.map(canonical)];
+    case "NewArray":
+      return ["NewArray", e.elements.map(canonical)];
+    case "Bitcast":
+      return ["Bitcast", canonical(e.value)];
     case "NewMatrix":
       return ["NewMatrix", e.elements.map(canonical)];
     case "MatrixFromRows":

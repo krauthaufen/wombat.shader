@@ -183,7 +183,7 @@ function dedupeDeclarations(module: Module): Module {
   const seen = new Set<string>();
   const values = module.values.filter((v) => {
     const key =
-      v.kind === "StorageBuffer" || v.kind === "Sampler" || v.kind === "Constant" ? `${v.kind}:${v.name}`
+      v.kind === "StorageBuffer" || v.kind === "Sampler" || v.kind === "Constant" || v.kind === "Variable" ? `${v.kind}:${v.name}`
       : v.kind === "Function" ? `Function:${v.signature.name}`
       : undefined;
     if (key === undefined) return true;

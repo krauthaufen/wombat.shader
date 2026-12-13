@@ -113,6 +113,18 @@ export function mapExprChildren(e: Expr, fn: ExprMapper): Expr {
       const components = mapArray(e.components, fn);
       return components === e.components ? e : { ...e, components };
     }
+    case "NewStruct": {
+      const fields = mapArray(e.fields, fn);
+      return fields === e.fields ? e : { ...e, fields };
+    }
+    case "NewArray": {
+      const elements = mapArray(e.elements, fn);
+      return elements === e.elements ? e : { ...e, elements };
+    }
+    case "Bitcast": {
+      const value = fn(e.value);
+      return value === e.value ? e : { ...e, value };
+    }
     case "NewMatrix": {
       const elements = mapArray(e.elements, fn);
       return elements === e.elements ? e : { ...e, elements };

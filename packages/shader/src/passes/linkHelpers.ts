@@ -663,6 +663,15 @@ function walkExprChildren(e: Expr, fn: (c: Expr) => void): void {
     case "NewVector":
       for (const c of e.components) fn(c);
       return;
+    case "NewStruct":
+      for (const c of e.fields) fn(c);
+      return;
+    case "NewArray":
+      for (const c of e.elements) fn(c);
+      return;
+    case "Bitcast":
+      fn(e.value);
+      return;
     case "NewMatrix":
       for (const c of e.elements) fn(c);
       return;

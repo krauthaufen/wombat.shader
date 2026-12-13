@@ -736,7 +736,7 @@ export function renameTypes(
     if (t.kind === "Struct") for (const f of t.fields) collectFromType(f.type);
   };
   for (const v of m.values) {
-    if (v.kind === "Constant") collectFromType(v.varType);
+    if (v.kind === "Constant" || v.kind === "Variable") collectFromType(v.varType);
     if (v.kind === "Function") {
       collectFromType(v.signature.returnType);
       for (const p of v.signature.parameters) collectFromType(p.type);
@@ -792,6 +792,10 @@ export function renameTypes(
         const init = rewriteRExprTypes(v.init, tf);
         if (varType === v.varType && init === v.init) return v;
         return { ...v, varType, init };
+      }
+      case "Variable": {
+        const varType = tf(v.varType);
+        return varType === v.varType ? v : { ...v, varType };
       }
       case "Function": {
         const signature = rewriteSignatureTypes(v.signature, tf);

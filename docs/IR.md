@@ -162,6 +162,9 @@ type ExprBody =
   | { kind: "MatrixRow", matrix: Expr, row: Expr }
   | { kind: "MatrixCol", matrix: Expr, col: Expr }
   | { kind: "NewVector", components: readonly Expr[] }                   // V3f(x, y, z)  also V3f(v2, z)
+  | { kind: "NewStruct", fields: readonly Expr[] }                       // Particle(pos, id): members in the struct's order
+  | { kind: "NewArray", elements: readonly Expr[] }                      // a fixed-size array value
+  | { kind: "Bitcast", value: Expr }                                     // the bits of `value` read as `type` (32-bit scalars, vectors of them)
   | { kind: "NewMatrix", elements: readonly Expr[] }                     // column-major flat
   | { kind: "MatrixFromRows", rows: readonly Expr[] }
   | { kind: "MatrixFromCols", cols: readonly Expr[] }
@@ -316,6 +319,7 @@ type BarrierScope = "workgroup" | "storage" | "subgroup";
 ```ts
 type ValueDef =
   | { kind: "Constant", varType: Type, name: string, init: RExpr }
+  | { kind: "Variable", varType: Type, name: string, init?: Expr }   // mutable, one an invocation (WGSL var<private>, a GLSL global); read as Var, written as LVar of that name
   | { kind: "Function", signature: FunctionSignature, body: Stmt, attributes?: readonly FnAttr[] }
   | { kind: "Entry", entry: EntryDef }
   | { kind: "Uniform", uniforms: readonly UniformDecl[] }
@@ -435,6 +439,11 @@ Order matters. Passes return new IR; nothing mutates in place.
 8. `legaliseTypes(module, target)` — target-specific lowering. WGSL
    requires explicit address spaces; GLSL doesn't. Splits combined
    samplers for WGSL or combines them for GLSL.
+
+Not in the pipeline, called by a host that has no compute stage:
+`computeAsPoints(module, opts)` turns a compute module into one
+vertex + fragment module for every place it writes, to be drawn as
+points (`passes/computeAsPoints.ts`).
 
 Each pass is `(Module) → Module` (or `(Module, args) → Module`) so
 they can be composed in any order during testing, and so the

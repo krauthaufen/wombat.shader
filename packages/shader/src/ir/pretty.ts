@@ -41,6 +41,8 @@ function valueDef(v: ValueDef, indent: number): string[] {
   switch (v.kind) {
     case "Constant":
       return [`${pad}const ${v.name} : ${type(v.varType)} = ${rExpr(v.init)}`];
+    case "Variable":
+      return [`${pad}var ${v.name} : ${type(v.varType)}${v.init ? ` = ${expr(v.init)}` : ""}`];
     case "Function": {
       const sig = v.signature;
       const params = sig.parameters.map((p) => `${p.name}: ${type(p.type)}`).join(", ");
@@ -208,6 +210,9 @@ function expr(e: Expr): string {
     case "MatrixRow":     return `row(${expr(e.matrix)}, ${expr(e.row)})`;
     case "MatrixCol":     return `${expr(e.matrix)}[${expr(e.col)}]`;
     case "NewVector":     return `${type(e.type)}(${e.components.map(expr).join(", ")})`;
+    case "NewStruct":     return `${type(e.type)}{${e.fields.map(expr).join(", ")}}`;
+    case "NewArray":      return `${type(e.type)}[${e.elements.map(expr).join(", ")}]`;
+    case "Bitcast":       return `bitcast<${type(e.type)}>(${expr(e.value)})`;
     case "NewMatrix":     return `${type(e.type)}(${e.elements.map(expr).join(", ")})`;
     case "MatrixFromCols": return `${type(e.type)}.fromCols(${e.cols.map(expr).join(", ")})`;
     case "MatrixFromRows": return `${type(e.type)}.fromRows(${e.rows.map(expr).join(", ")})`;

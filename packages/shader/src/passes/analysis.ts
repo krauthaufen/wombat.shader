@@ -156,7 +156,7 @@ const expressionKinds = new Set<Expr["kind"]>([
   "Transpose","Inverse","Determinant",
   "Dot","Cross","Length","VecSwizzle","VecItem",
   "MatrixElement","MatrixRow","MatrixCol",
-  "NewVector","NewMatrix","MatrixFromRows","MatrixFromCols",
+  "NewVector","NewMatrix","MatrixFromRows","MatrixFromCols","NewStruct","NewArray","Bitcast",
   "ConvertMatrix","Convert",
   "And","Or","BitAnd","BitOr","BitXor","ShiftLeft","ShiftRight",
   "Eq","Neq","Lt","Le","Gt","Ge",

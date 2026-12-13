@@ -208,6 +208,15 @@ export type ExprBody =
   | { readonly kind: "MatrixRow"; readonly matrix: Expr; readonly row: Expr }
   | { readonly kind: "MatrixCol"; readonly matrix: Expr; readonly col: Expr }
   | { readonly kind: "NewVector"; readonly components: readonly Expr[] }
+  /** A struct value from its members, in the order the struct (`type`) declares them. */
+  | { readonly kind: "NewStruct"; readonly fields: readonly Expr[] }
+  /** A fixed-size array value (`type`) from its elements. */
+  | { readonly kind: "NewArray"; readonly elements: readonly Expr[] }
+  /**
+   * The bits of `value` read as `type`: between 32-bit scalars, or vectors
+   * of them of the same size (WGSL `bitcast<T>`, GLSL `floatBitsToUint` & co).
+   */
+  | { readonly kind: "Bitcast"; readonly value: Expr }
   | { readonly kind: "NewMatrix"; readonly elements: readonly Expr[] }
   | { readonly kind: "MatrixFromRows"; readonly rows: readonly Expr[] }
   | { readonly kind: "MatrixFromCols"; readonly cols: readonly Expr[] }
@@ -405,6 +414,13 @@ export interface UniformDecl {
 
 export type ValueDef =
   | { readonly kind: "Constant"; readonly varType: Type; readonly name: string; readonly init: RExpr }
+  /**
+   * A mutable variable of the module, one a shader invocation (WGSL
+   * `var<private>`, a GLSL global). Bodies read it as `Var` and write it
+   * as `LVar` of that name (`mutable: true`). Without `init` it starts
+   * as zero.
+   */
+  | { readonly kind: "Variable"; readonly varType: Type; readonly name: string; readonly init?: Expr }
   | {
       readonly kind: "Function";
       readonly signature: FunctionSignature;

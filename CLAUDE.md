@@ -74,6 +74,12 @@ TS source ──► parseShader ──► IR Module ──► passes ──► e
   `resolveHoles` (closure-hole specialisation). IR substitution passes
   (`substituteUniforms` / `substituteAttributes` / `substituteInputs`)
   also live here and ship via the `./passes` subpath.
+- **computeAsPoints** (`passes/computeAsPoints.ts`, not in the
+  pipeline): a compute module as vertex + fragment modules, one a write
+  site, for hosts without a compute stage (wombat.rendering's WebGL2
+  backend draws them as points). It lowers every storage load to loads
+  of words and keeps the invocation's own writes in a log, all on the
+  IR: module variables (`Variable`), `NewStruct` / `NewArray`, `Bitcast`.
 - **emitters**: WGSL emits per-segment source maps (per-Expr
   granularity for assignments + expression statements). GLSL emits
   line-granular maps. Both produce a `bindings` summary

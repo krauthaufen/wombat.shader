@@ -87,3 +87,5 @@ export {
   renameFunctions,
 } from "./rename.js";
 export type { RenameMapping } from "./rename.js";
+export { computeAsPoints, COMPUTE_POINTS } from "./computeAsPoints.js";
+export type { ComputePoints, ComputePointSite, ComputePointsOptions } from "./computeAsPoints.js";

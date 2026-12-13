@@ -1,0 +1,106 @@
+// computeAsPoints: a compute module as vertex + fragment modules, one a
+// write site, and the IR it needs (module variables, struct constructors,
+// bit casts).
+import { describe, expect, it } from "vitest";
+import { parseShader } from "@aardworx/wombat.shader/frontend";
+import { stage } from "@aardworx/wombat.shader";
+import { computeAsPoints, COMPUTE_POINTS } from "@aardworx/wombat.shader/passes";
+import type { Module, Type, ValueDef } from "@aardworx/wombat.shader/ir";
+
+const Tf32: Type = { kind: "Float", width: 32 };
+const Tu32: Type = { kind: "Int", signed: false, width: 32 };
+const Cell: Type = { kind: "Struct", name: "Cell", fields: [
+  { name: "v", type: { kind: "Vector", element: Tf32, dim: 3 } }, { name: "n", type: Tu32 },
+] } as Type;
+const cells: Type = { kind: "Array", element: Cell, length: "runtime" };
+const words: Type = { kind: "Array", element: Tu32, length: "runtime" };
+
+function compute(source: string): Module {
+  const sb = (name: string, slot: number, layout: Type): ValueDef => ({ kind: "StorageBuffer", binding: { group: 0, slot }, name, layout, access: "read" });
+  const uniform: ValueDef = { kind: "Uniform", uniforms: [{ name: "count", type: Tu32, group: 0, slot: 3, buffer: "params" }] };
+  const parsed = parseShader({
+    source, entries: [{ name: "csMain", stage: "compute" }],
+    externalTypes: new Map<string, Type>([["cells", cells], ["Cell", Cell], ["sums", words], ["out", words], ["count", Tu32]]),
+  });
+  return { ...parsed, values: [sb("cells", 0, cells), sb("sums", 1, words), sb("out", 2, words), uniform, ...parsed.values] };
+}
+
+describe("computeAsPoints", () => {
+  const source = `
+    declare const cells: Cell[];
+    declare const sums: number[];
+    declare const out: number[];
+    declare const count: u32;
+    /** @workgroupSize 4 2 1 */
+    export function csMain(b: ComputeBuiltins): void {
+      const i = b.globalInvocationId.x as i32;
+      const n = count as i32;
+      out[i] = sums[i];
+      for (let j = 1; j < n; j++) { sums[i * 8 + j] = sums[i * 8 + j - 1] + sums[i * 8 + j]; }
+      const c = cells[i];
+      if (c.n == (0 as u32)) { return; }
+      cells[i].v = new V3f(c.v.y, c.v.x, c.n as f32);
+    }`;
+
+  it("finds the sites, what they cost and what has to be logged", () => {
+    const p = computeAsPoints(compute(source), { widthLog2: 12 });
+    expect(p.workgroupSize).toEqual([4, 2, 1]);
+    expect(p.sites.map((s) => [s.target, s.kind, s.points, s.logged])).toEqual([
+      ["out", "buffer", 1, false],
+      ["sums", "buffer", 1, true],   // read again in the next round of the loop
+      ["cells", "buffer", 3, false], // only read before it is written
+    ]);
+    expect(p.logged).toEqual(["sums"]);
+    expect(p.sites.map((s) => s.runs((name) => name === "count" ? 6 : undefined))).toEqual([1, 5, 1]);
+  });
+
+  it("a loop without bounds it can read needs maxLoopWrites", () => {
+    const src = `
+      declare const out: number[];
+      /** @workgroupSize 1 1 1 */
+      export function csMain(b: ComputeBuiltins): void {
+        let k = b.globalInvocationId.x as i32;
+        while (k > 0) { out[k] = 1 as u32; k = k / 2; }
+      }`;
+    expect(() => computeAsPoints(compute(src), { widthLog2: 12 })).toThrow(/maxLoopWrites/);
+    expect(computeAsPoints(compute(src), { widthLog2: 12, maxLoopWrites: 9 }).sites[0]!.runs(() => undefined)).toBe(9);
+  });
+
+  it("each site compiles to a vertex and a fragment stage, for both targets", () => {
+    const p = computeAsPoints(compute(source), { widthLog2: 12 });
+    for (let k = 0; k < p.sites.length; k++) {
+      const glsl = stage(p.module(k, 16)).compile({ target: "glsl" });
+      expect(glsl.stages.map((s) => s.stage)).toEqual(["vertex", "fragment"]);
+      const vs = glsl.stages[0]!.source;
+      // the compute body is a function of its own (it may return early), its state module variables
+      expect(vs).toContain("void _cs_body()");
+      expect(vs).toMatch(/^bool _cs_on;$/m);
+      expect(vs).toMatch(/^flat out uvec4 _cs_out;$/m);
+      // loads are loads of words: a logged buffer through its log, a struct from its members
+      expect(vs).toContain("uint _cs_load_sums(uint w)");
+      expect(vs).toContain("struct Cell {");
+      expect(vs).toMatch(/Cell\(vec3\(uintBitsToFloat\(/);
+      expect(glsl.interface.uniformBlocks.map((b) => b.name)).toContain(COMPUTE_POINTS.block);
+
+      const wgsl = stage(p.module(k, 16)).compile({ target: "wgsl" }).stages[0]!.source;
+      expect(wgsl).toContain("var<private> _cs_on: bool;");
+      expect(wgsl).toContain("var<private> _cs_lw_sums: array<u32, 16>;");
+      expect(wgsl).toMatch(/Cell\(vec3<f32>\(bitcast<f32>\(/);
+      expect(wgsl).toMatch(/var<storage, read> cells: array<u32>;/);
+    }
+  });
+
+  it("refuses what cannot be drawn", () => {
+    const helper = `
+      declare const out: number[];
+      function put(i: i32): void { out[i] = 1 as u32; }
+      /** @workgroupSize 1 1 1 */
+      export function csMain(b: ComputeBuiltins): void { put(b.globalInvocationId.x as i32); }`;
+    const sb: ValueDef = { kind: "StorageBuffer", binding: { group: 0, slot: 0 }, name: "out", layout: words, access: "read" };
+    const parsed = parseShader({
+      source: helper, entries: [{ name: "csMain", stage: "compute" }], helpers: ["put"],
+      externalTypes: new Map<string, Type>([["out", words]]),
+    });
+    expect(() => computeAsPoints({ ...parsed, values: [sb, ...parsed.values] }, { widthLog2: 12 })).toThrow(/other than the entry/);
+  });
+});
