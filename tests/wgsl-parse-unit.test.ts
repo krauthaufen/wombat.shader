@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { parseWgsl, textureSamplerPairs, WgslSyntaxError } from "@aardworx/wombat.shader/wgsl";
 import { compileModule } from "@aardworx/wombat.shader";
+import { computeAsPoints } from "@aardworx/wombat.shader/passes";
 import type { EntryDef, Module, ValueDef } from "@aardworx/wombat.shader/ir";
 import { validateWgsl, formatFailure } from "./_wgsl-validator.js";
 
@@ -424,5 +425,42 @@ describe("parseWgsl: textures and samplers", () => {
     expect(() => glsl(`
       @group(0) @binding(0) var<storage, read_write> a: array<atomic<u32>>;
       @compute @workgroup_size(1) fn main() { atomicStore(&a[0], 1u); }`)).toThrow(/atomic/);
+  });
+});
+
+describe("parseWgsl: compute shaders as points", () => {
+  it("a parsed compute module is one computeAsPoints takes; the size of a storage texture is the host's", () => {
+    const m = parseWgsl(`
+      struct P { gain: f32 }
+      @group(0) @binding(0) var src: texture_2d<f32>;
+      @group(0) @binding(1) var dst: texture_storage_2d<rgba8unorm, write>;
+      @group(0) @binding(2) var ids: texture_storage_2d<r32uint, write>;
+      @group(0) @binding(3) var<uniform> p: P;
+      @group(0) @binding(4) var<storage, read> weights: array<f32>;
+      @group(0) @binding(5) var<storage, read_write> sums: array<f32>;
+      const TAPS = 3u;
+      @compute @workgroup_size(8, 8)
+      fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+        let size = textureDimensions(dst);
+        if (gid.x >= size.x || gid.y >= size.y) { return; }
+        var acc = vec4<f32>(0.0);
+        for (var i = 0u; i < TAPS; i++) { acc += textureLoad(src, vec2<i32>(gid.xy) + vec2<i32>(i32(i), 0), 0) * weights[i]; }
+        textureStore(dst, vec2<i32>(gid.xy), acc * p.gain);
+        textureStore(ids, gid.xy, vec4<u32>(textureDimensions(ids).x + textureDimensions(src).y, 0u, 0u, 0u));
+        for (var i = 0u; i < TAPS; i++) { sums[gid.x * TAPS + i] = acc.x * weights[i]; }
+      }`);
+    const p = computeAsPoints(m, { widthLog2: 12 });
+    expect(p.workgroupSize).toEqual([8, 8, 1]);
+    expect(p.sites.map((s) => [s.target, s.kind, s.format, s.runs(() => undefined)])).toEqual([
+      ["dst", "texture", "rgba8unorm", 1], ["ids", "texture", "r32uint", 1], ["sums", "buffer", undefined, 3],
+    ]);
+    const site = (k: number): string => compileModule(p.module(k, 16), { target: "glsl" }).stages[0]!.source;
+    // the texture drawn into: the size the host passes; another: the texture it is read as
+    expect(site(0)).toContain("_cs_tgt.xy");
+    expect(site(0)).not.toContain("textureSize(dst");
+    expect(site(1)).toContain("uvec2(textureSize(dst, 0))");
+    expect(site(1)).toMatch(/_cs_tgt\.xy\.x \+ uvec2\(textureSize\(src, 0\)\)\.y/);
+    expect(site(2)).toContain("p_gain");
+    for (let k = 0; k < 3; k++) expect(site(k)).toContain("texelFetch(src, ");
   });
 });

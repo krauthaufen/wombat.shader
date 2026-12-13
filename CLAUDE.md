@@ -13,7 +13,7 @@ helper-fusion linker, matrix row/col reversal). All planned phases
 shipped. Remaining roadmap lives in `TODO.md` (the old 12-phase
 `plan.md` was folded into it); cross-repo status in
 `/mnt/box/notes/aardvark-wombat/wombat-todo.md`. Reference docs: `docs/INTRINSICS.md`,
-`docs/IR.md`.
+`docs/IR.md`, `docs/WGSL-FRONTEND.md`.
 
 ## Repository layout
 
@@ -74,6 +74,12 @@ TS source ──► parseShader ──► IR Module ──► passes ──► e
   `resolveHoles` (closure-hole specialisation). IR substitution passes
   (`substituteUniforms` / `substituteAttributes` / `substituteInputs`)
   also live here and ship via the `./passes` subpath.
+- **WGSL front end** (`wgsl/lex.ts`, `parse.ts`, `lower.ts`;
+  `parseWgsl(source, { overrides, label, entryPoints })` from the
+  `./wgsl` subpath): hand-written WGSL → IR `Module`, in the IR's matrix
+  convention, resources pinned to their `@group` / `@binding` (`keep`),
+  textures and samplers apart. Mapping, caller's rules and what is
+  refused: `docs/WGSL-FRONTEND.md`.
 - **computeAsPoints** (`passes/computeAsPoints.ts`, not in the
   pipeline): a compute module as vertex + fragment modules, one a write
   site, for hosts without a compute stage (wombat.rendering's WebGL2

@@ -323,8 +323,8 @@ type ValueDef =
   | { kind: "Function", signature: FunctionSignature, body: Stmt, attributes?: readonly FnAttr[] }
   | { kind: "Entry", entry: EntryDef }
   | { kind: "Uniform", uniforms: readonly UniformDecl[] }
-  | { kind: "StorageBuffer", binding: BindingPoint, name: string, layout: Type, access: "read" | "read_write" }
-  | { kind: "Sampler", binding: BindingPoint, name: string, type: Type };
+  | { kind: "StorageBuffer", binding: BindingPoint, name: string, layout: Type, access: "read" | "read_write", keep?: boolean, fixedAccess?: boolean }
+  | { kind: "Sampler", binding: BindingPoint, name: string, type: Type, keep?: boolean };
 
 type FnAttr = "inline" | "no_inline" | "must_use";
 
@@ -373,10 +373,31 @@ interface UniformDecl {
   readonly group?: number;                            // WGSL bind group
   readonly slot?: number;
   readonly buffer?: string;                           // GLSL UBO name; same name = same block
+  readonly keep?: boolean;                            // pinned: see below
 }
 
 interface BindingPoint { group: number; slot: number }
 ```
+
+**Pinned bindings (`keep`).** By default the WGSL emitter numbers the
+bindings itself (group 0; uniform buffers, then samplers and textures,
+then storage buffers) and `reduceUniforms` drops what nothing reads.
+`keep: true` on a `StorageBuffer`, a `Sampler` or the members of a
+uniform buffer says the host has committed to the declared group and
+slot: the emitter and `runtime/interface.ts` use them as they are,
+automatic numbers skip those slots, and the declaration stays whether it
+is read or not (a pinned uniform buffer keeps all its members — its
+layout is the host's). `fixedAccess: true` on a `StorageBuffer` keeps
+`inferStorageAccess` from changing its declared `access`.
+
+**Textures and samplers.** A `Sampler` value is one of three things, by
+its type: a combined sampler (`Sampler` type; what the TypeScript front
+end makes, split into `S` + `S_view` for WGSL by `legaliseTypes`), a
+texture alone (`Texture`, `StorageTexture`), or — `Sampler` type with
+`keep` — WGSL's own `sampler`, declared apart from its textures. Calls on
+separately declared ones have WGSL's shape, `textureSample(t, s, uv)`;
+`legaliseTypes` turns them into GLSL's (the texture is the sampler, the
+sampler argument goes). See [WGSL-FRONTEND.md](WGSL-FRONTEND.md).
 
 **Departures from FShade:**
 
