@@ -137,7 +137,15 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   for (const v of module.values) {
     if (v.kind === "Uniform") emitUniformGroup(ctx, v.uniforms);
     else if (v.kind === "Sampler") emitSampler(ctx, v.name, v.type);
-    else if (v.kind === "StorageBuffer" && ctx.storage.has(v.name)) w.line(`uniform usampler2D ${v.name};`);
+    else if (v.kind === "StorageBuffer" && ctx.storage.has(v.name)) {
+      w.line(`uniform usampler2D ${v.name};`);
+      // its loader: the host says which buffers it keeps four words a texel (see STORAGE_LOADERS)
+      w.line(`#ifdef WSB_WIDE_${v.name}`);
+      w.line(`#define _wsb_${v.name}(w) _wsb_u4(${v.name}, w)`);
+      w.line(`#else`);
+      w.line(`#define _wsb_${v.name}(w) _wsb_u(${v.name}, w)`);
+      w.line(`#endif`);
+    }
   }
   if (module.values.some((v) => v.kind === "Uniform" || v.kind === "Sampler" || v.kind === "StorageBuffer")) w.blank();
 
@@ -235,14 +243,16 @@ interface Ctx {
 // the offsets WGSL's layout gives the element type, so the host uploads
 // the same bytes it would give WebGPU. The row width is the host's: it
 // defines WGL_SHIFT / WGL_MASK ahead of this (after the precision lines)
-// when its textures are not 4096 wide.
+// when its textures are not 4096 wide. A buffer the host keeps four words
+// a texel (RGBA32UI) is read so when the host defines `WSB_WIDE_<name>`
+// there as well.
 const STORAGE_LOADERS = `
 #ifndef WGL_SHIFT
 #define WGL_SHIFT 12u
 #define WGL_MASK 4095u
 #endif
 uint _wsb_u(highp usampler2D s, uint w) { return texelFetch(s, ivec2(int(w & WGL_MASK), int(w >> WGL_SHIFT)), 0).r; }
-float _wsb_f(highp usampler2D s, uint w) { return uintBitsToFloat(_wsb_u(s, w)); }
+uint _wsb_u4(highp usampler2D s, uint w) { uint t = w >> 2u; return texelFetch(s, ivec2(int(t & WGL_MASK), int(t >> WGL_SHIFT)), 0)[int(w & 3u)]; }
 `;
 
 const roundUp = (n: number, a: number): number => Math.ceil(n / a) * a;
@@ -279,8 +289,8 @@ function storageLoad(name: string, off: string, t: Type): string {
   const word = (bytes: number): string => bytes === 0 ? `((${off}) >> 2u)` : `(((${off}) + ${bytes}u) >> 2u)`;
   const at = (bytes: number): string => bytes === 0 ? off : `(${off}) + ${bytes}u`;
   switch (t.kind) {
-    case "Float": return `_wsb_f(${name}, ${word(0)})`;
-    case "Int": return t.signed ? `int(_wsb_u(${name}, ${word(0)}))` : `_wsb_u(${name}, ${word(0)})`;
+    case "Float": return `uintBitsToFloat(_wsb_${name}(${word(0)}))`;
+    case "Int": return t.signed ? `int(_wsb_${name}(${word(0)}))` : `_wsb_${name}(${word(0)})`;
     case "Vector": {
       const comps = Array.from({ length: t.dim }, (_, i) => storageLoad(name, at(4 * i), t.element));
       return `${typeStr(t)}(${comps.join(", ")})`;

@@ -39,8 +39,6 @@ const NO_POINTS: Record<string, RegExp> = {
   // writes in helper functions
   "atlasMipGutterKernel.WGSL": /writes inside functions other than the entry/,
   "derivedUniforms.uberKernel": /writes inside functions other than the entry/,
-  // a struct buffer assigned as a whole (`result = res;`)
-  "pickArgminCompute.argmin:decode": /this use of storage buffer "result" cannot be drawn/,
   // texture_multisampled_2d has no form in GLSL ES 3.00
   "pickResolveCompute.ms4": /multisampled texture "srcMS"/,
 };
