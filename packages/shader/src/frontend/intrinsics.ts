@@ -98,7 +98,8 @@ export const INTRINSICS: Record<string, IntrinsicRef> = {
   asin: makePure("asin", scalarOnly),
   acos: makePure("acos", scalarOnly),
   atan: makePure("atan", scalarOnly),
-  atan2: makePure("atan2", scalarOnly),
+  // GLSL has no atan2: its two-argument atan is the same function.
+  atan2: makePureWithEmit("atan2", { glsl: "atan", wgsl: "atan2" }, scalarOnly),
   sinh: makePure("sinh", elementWise),
   cosh: makePure("cosh", elementWise),
   tanh: makePure("tanh", elementWise),
@@ -114,7 +115,7 @@ export const INTRINSICS: Record<string, IntrinsicRef> = {
   log2: makePure("log2", scalarOnly),
   pow: makePure("pow", elementWise),
   sqrt: makePure("sqrt", elementWise),
-  inversesqrt: makePure("inversesqrt", elementWise),
+  inversesqrt: makePureWithEmit("inversesqrt", { glsl: "inversesqrt", wgsl: "inverseSqrt" }, elementWise),
 
   // utility
   abs: makePure("abs", elementWise),
@@ -141,7 +142,7 @@ export const INTRINSICS: Record<string, IntrinsicRef> = {
   normalize: makePure("normalize", elementWise),
   reflect: makePure("reflect", elementWise),
   refract: makePure("refract", elementWise),
-  faceforward: makePure("faceforward", elementWise),
+  faceforward: makePureWithEmit("faceforward", { glsl: "faceforward", wgsl: "faceForward" }, elementWise),
 
   // derivatives (fragment-only). GLSL spells them `dFdx`/`dFdy`,
   // WGSL spells them `dpdx`/`dpdy`; `fwidth` is the same in both.
