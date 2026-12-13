@@ -1065,7 +1065,7 @@ function typeStr(t: Type): string {
       // companion sampler isn't a valid GLSL type. Upstream legalisation
       // should have folded textures into Samplers before we got here.
       return samplerTypeStr({
-        target: t.target,
+        target: t.arrayed && t.target === "2D" ? "2DArray" : t.target,
         sampled: t.sampled,
         comparison: t.comparison === true,
       });

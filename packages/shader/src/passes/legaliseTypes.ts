@@ -237,8 +237,12 @@ function splitWgslSamplers(module: Module): Module {
  *   textureDimensions(t[, level])  → uvecN(textureSize(t, level))
  *   a depth texture's value        → `.x` of GLSL's vec4
  *
+ * A 2D array texture: the layer goes into the coordinate
+ * (`textureSampleLevel(t, s, uv, layer, lod)` → `textureLod(t, vec3(uv, layer), lod)`),
+ * `textureNumLayers(t)` is `textureSize(t, 0).z`.
+ *
  * What GLSL ES 3.00 cannot say is refused by name: a texture used with
- * two samplers, multisampled and arrayed textures.
+ * two samplers, multisampled textures, arrays of cubes.
  */
 function combineGlslSamplers(module: Module): Module {
   const textures = new Map<string, Extract<Type, { kind: "Texture" }>>();
@@ -277,7 +281,7 @@ function combineGlslSamplers(module: Module): Module {
     const t = tex.type;
     const name = e.op.emit.wgsl;
     if (t.multisampled) throw new Error(`legaliseTypes: multisampled texture "${tex.name}" (${name}) is not supported on WebGL2 (GLSL ES 3.00)`);
-    if (t.arrayed) throw new Error(`legaliseTypes: array texture "${tex.name}" (${name}) is not supported by the GLSL lowering of WGSL-shaped texture calls`);
+    if (t.arrayed && (t.target !== "2D" || t.comparison)) throw new Error(`legaliseTypes: array texture "${tex.name}" (${name}) is not supported by the GLSL lowering of WGSL-shaped texture calls`);
     let rest = e.args.slice(1);
     const smp = rest[0];
     if (smp && smp.type.kind === "Sampler") {
@@ -301,6 +305,31 @@ function combineGlslSamplers(module: Module): Module {
     const depth = (call: Expr): Expr => t.comparison && e.type.kind === "Float"
       ? { kind: "VecSwizzle", value: { ...call, type: vec(Tfloat, 4) } as Expr, comps: ["x"], type: e.type }
       : call;
+    const constInt = (v: number): Expr => ({ kind: "Const", value: { kind: "Int", signed: true, value: v }, type: Tint });
+    if (t.arrayed) {
+      // (the layer follows the coordinates in every call that has them)
+      const sizeOf = (level: Expr): Expr => glslCall("textureSize", [tex, level], vec(Tint, 3));
+      switch (name) {
+        case "textureDimensions":
+          return { kind: "Convert", value: { kind: "VecSwizzle", value: sizeOf(rest[0] ? signed(rest[0]) : constInt(0)), comps: ["x", "y"], type: vec(Tint, 2) }, type: e.type };
+        case "textureNumLayers":
+          return { kind: "Convert", value: { kind: "VecSwizzle", value: sizeOf(constInt(0)), comps: ["z"], type: Tint }, type: e.type };
+        case "textureLoad": {
+          const [coords, layer, level] = rest;
+          if (!coords || !layer || !level) return e;
+          const p: Expr = { kind: "NewVector", components: [signed(coords), signed(layer)], type: vec(Tint, 3) };
+          return glslCall("texelFetch", [tex, p, signed(level)], e.type);
+        }
+        case "textureSample": case "textureSampleLevel": case "textureSampleBias": case "textureSampleGrad": {
+          const [coords, layer, ...more] = rest;
+          if (!coords || !layer) return e;
+          const p: Expr = { kind: "NewVector", components: [coords, { kind: "Convert", value: layer, type: Tfloat }], type: vec(Tfloat, 3) };
+          return { ...e, args: [tex, p, ...more] };
+        }
+        default:
+          throw new Error(`legaliseTypes: array texture "${tex.name}" (${name}) is not supported by the GLSL lowering of WGSL-shaped texture calls`);
+      }
+    }
     switch (name) {
       case "textureDimensions": {
         const dims = t.target === "3D" ? 3 : 2;

@@ -418,7 +418,7 @@ describe("parseWgsl: textures and samplers", () => {
     expect(() => glsl(fs("return textureSample(t, s, uv) + textureSample(t, s2, uv);"))).toThrow(/texture "t" is used with two samplers \("s", "s2"\)/);
     expect(() => glsl(fs("return vec4<f32>(textureLoad(d, vec2<i32>(p.xy), 0) + textureSampleCompare(d, sc, uv, 0.5));"))).toThrow(/depth texture "d" is both compared and read/);
     expect(() => glsl(fs("return textureLoad(m, vec2<i32>(p.xy), 1);", "@group(1) @binding(0) var m: texture_multisampled_2d<f32>;"))).toThrow(/multisampled texture "m"/);
-    expect(() => glsl(fs("return textureSample(a, s, uv, 1);", "@group(1) @binding(0) var a: texture_2d_array<f32>;"))).toThrow(/array texture "a"/);
+    expect(glsl(fs("return textureSample(a, s, uv, 1);", "@group(1) @binding(0) var a: texture_2d_array<f32>;"))[0]).toMatch(/texture\(a, vec3\(/);
     expect(() => glsl(fs("return vec4<f32>(f32(textureNumLevels(t)));"))).toThrow(/"textureNumLevels" has no GLSL ES 3\.00 form/);
     expect(() => glsl(fs("return textureGather(0, t, s, uv);"))).toThrow(/textureGather/);
     expect(() => glsl(`

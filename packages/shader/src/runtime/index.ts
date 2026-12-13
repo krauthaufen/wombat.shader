@@ -48,3 +48,4 @@ export { effectDependencies, type OutputDep } from "../passes/effectDeps.js";
 //
 //   import { linkEffect } from "@aardworx/wombat.shader-runtime/webgl2";
 //   import { createShaderModules } from "@aardworx/wombat.shader-runtime/webgpu";
+export { wgslLibraryToGlsl } from "./wgslLibrary.js";
