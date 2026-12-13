@@ -104,3 +104,30 @@ describe("computeAsPoints", () => {
     expect(() => computeAsPoints({ ...parsed, values: [sb, ...parsed.values] }, { widthLog2: 12 })).toThrow(/other than the entry/);
   });
 });
+
+describe("computeAsPoints: a storage buffer that is one struct", () => {
+  it("is written whole and by member, and read back", async () => {
+    const { parseWgsl } = await import("@aardworx/wombat.shader/wgsl");
+    const { computeAsPoints } = await import("@aardworx/wombat.shader/passes");
+    const { compileModule } = await import("@aardworx/wombat.shader");
+    const module = parseWgsl(`
+      struct Result { found: u32, px: i32, d: f32, v: vec2<f32> };
+      @group(0) @binding(0) var<storage, read_write> result: Result;
+      @group(0) @binding(1) var<storage, read> src: array<u32>;
+      @compute @workgroup_size(1)
+      fn main() {
+        var r: Result;
+        r.found = src[0];
+        r.px = 3;
+        result = r;
+        result.d = f32(result.px) * 2.0;
+      }`);
+    const points = computeAsPoints(module, { widthLog2: 12 });
+    expect(points.sites.map((s) => [s.target, s.points])).toEqual([["result", 5], ["result", 1]]);
+    expect(points.logged).toEqual(["result"]);
+    for (let k = 0; k < points.sites.length; k++) {
+      const glsl = compileModule(points.module(k, 16), { target: "glsl" });
+      expect(glsl.stages.length).toBe(2);
+    }
+  });
+});

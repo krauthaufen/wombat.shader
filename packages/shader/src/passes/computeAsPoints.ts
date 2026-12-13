@@ -409,7 +409,13 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
   // A write's place.
   const constOf = (e: Node): number | undefined => e.kind === "Const" && typeof e.value?.value === "number" ? e.value.value : undefined;
   const placeOf = (t: Node): Place | undefined => {
-    if (t.kind === "LItem" && t.target.kind === "LVar" && buffers.has(t.target.var.name)) {
+    // a buffer that is one value (a struct, not an array): the whole of it
+    if (t.kind === "LVar" && buffers.has(t.var.name)) {
+      const l = buffers.get(t.var.name)!.layout;
+      if (l.kind === "Array") return undefined;
+      return { name: t.var.name, index: ci(0), stride: 0, type: l, off: 0, dyn: [], words: wordsOf(l) };
+    }
+    if (t.kind === "LItem" && t.target.kind === "LVar" && buffers.has(t.target.var.name) && buffers.get(t.target.var.name)!.layout.kind === "Array") {
       const elem = elementOf(t.target.var.name);
       return { name: t.target.var.name, index: t.index, stride: strideOf(elem), type: elem, off: 0, dyn: [], words: wordsOf(elem) };
     }
@@ -443,9 +449,13 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
 
   // A load's place: `buf[i]`, or a member or an array item of one. `again` rewrites what is inside an index.
   const loadPlace = (e: Node, again: (n: Node) => Node): { name: string; base: Expr; type: Type } | undefined => {
+    if (e.kind === "ReadInput" && e.scope === "Uniform" && buffers.has(e.name)) {
+      const l = buffers.get(e.name)!.layout;
+      return l.kind === "Array" ? undefined : { name: e.name, base: cu(0), type: l };
+    }
     if (e.kind === "Item") {
       const t = e.target;
-      if (t.kind === "ReadInput" && t.scope === "Uniform" && buffers.has(t.name)) {
+      if (t.kind === "ReadInput" && t.scope === "Uniform" && buffers.has(t.name) && buffers.get(t.name)!.layout.kind === "Array") {
         const elem = elementOf(t.name);
         return { name: t.name, base: bin("Mul", conv(again(e.index), Tu32), cu(strideOf(elem)), Tu32), type: elem };
       }
@@ -499,7 +509,8 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     };
     const r: Rewriter = {
       pre(n, loops, again) {
-        if (n.kind !== "Item" && n.kind !== "Field") return undefined;
+        const whole = n.kind === "ReadInput" && n.scope === "Uniform" && buffers.has(n.name) && buffers.get(n.name)!.layout.kind !== "Array";
+        if (n.kind !== "Item" && n.kind !== "Field" && !whole) return undefined;
         const b = rootBuffer(n);
         if (b === undefined) return undefined;
         const place = loadPlace(n, again);
