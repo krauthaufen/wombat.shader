@@ -112,7 +112,13 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
       emitStructDecl(ctx, t);
     }
   }
-  if (module.types.length > 0) w.blank();
+  // ... and those only a storage buffer's element type names (inner ones first).
+  const declare = (t: Type): void => {
+    if (t.kind === "Array") declare(t.element);
+    else if (t.kind === "Struct") { for (const f of t.fields) declare(f.type); emitStructDecl(ctx, t); }
+  };
+  for (const t of ctx.storage.values()) declare(t);
+  if (ctx.structs.size > 0) w.blank();
 
   // Uniforms / samplers — only for the chosen entry's surface area.
   for (const v of module.values) {
