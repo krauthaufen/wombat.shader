@@ -1,4 +1,4 @@
-export { emitGlsl } from "./emit.js";
+export { emitGlsl, glslBlockName } from "./emit.js";
 export type {
   EmitResult,
   BindingMap,

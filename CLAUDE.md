@@ -12,7 +12,7 @@ Status: stable — TS → WGSL/GLSL compiler with full IR optimisation
 helper-fusion linker, matrix row/col reversal). All planned phases
 shipped. Remaining roadmap lives in `TODO.md` (the old 12-phase
 `plan.md` was folded into it); cross-repo status in
-`~/claude/wombat-todo.md`. Reference docs: `docs/INTRINSICS.md`,
+`/mnt/box/notes/aardvark-wombat/wombat-todo.md`. Reference docs: `docs/INTRINSICS.md`,
 `docs/IR.md`.
 
 ## Repository layout

@@ -211,6 +211,27 @@ function builtinMap(e: EntryDef, direction: "in" | "out"): Map<string, string> {
   return out;
 }
 
+// Words GLSL ES 3.00 keeps for itself that are ordinary names elsewhere
+// (a uniform buffer called `uniform`, an input called `input`).
+const GLSL_RESERVED = new Set([
+  "uniform", "in", "out", "inout", "input", "output", "attribute", "varying", "buffer", "shared",
+  "sampler", "texture", "filter", "common", "layout", "precision", "struct", "const", "flat",
+  "smooth", "centroid", "invariant", "active", "partition", "resource", "sample", "patch",
+  "subroutine", "coherent", "volatile", "restrict", "readonly", "writeonly", "atomic_uint",
+  "noperspective", "lowp", "mediump", "highp", "discard", "switch", "case", "default", "union",
+  "enum", "typedef", "template", "this", "class", "namespace", "using", "external", "interface",
+  "long", "short", "double", "half", "fixed", "unsigned", "superp", "inline", "noinline",
+  "public", "static", "extern", "goto", "sizeof", "cast", "asm",
+]);
+
+/**
+ * The name a uniform buffer's block has in emitted GLSL: its own, unless
+ * GLSL reserves that word. A host looks a block up under this name.
+ */
+export function glslBlockName(buffer: string): string {
+  return GLSL_RESERVED.has(buffer) || buffer.startsWith("gl_") ? `_${buffer}_block` : buffer;
+}
+
 function pickEntry(module: Module, entryName?: string): EntryDef {
   const entries = module.values.flatMap((v) => v.kind === "Entry" ? [v.entry] : []);
   if (entries.length === 0) throw new Error("emitGlsl: module has no entry point");
@@ -275,7 +296,7 @@ function emitUniformGroup(ctx: Ctx, uniforms: readonly UniformDecl[]): void {
   }
   for (const [buffer, group] of buckets) {
     if (buffer) {
-      ctx.out.line(`layout(std140) uniform ${buffer} {`);
+      ctx.out.line(`layout(std140) uniform ${glslBlockName(buffer)} {`);
       ctx.out.inc();
       for (const u of group) {
         ctx.out.line(`${typeStr(u.type)} ${u.name};`);

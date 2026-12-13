@@ -159,6 +159,7 @@ describe("hello triangle — GLSL ES 3.00", () => {
     expect(r.source).toMatchInlineSnapshot(`
       "#version 300 es
       precision highp float;
+      precision highp int;
 
       uniform mat4 u_mvp;
 
@@ -181,6 +182,7 @@ describe("hello triangle — GLSL ES 3.00", () => {
     expect(r.source).toMatchInlineSnapshot(`
       "#version 300 es
       precision highp float;
+      precision highp int;
 
       uniform mat4 u_mvp;
 
