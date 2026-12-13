@@ -86,6 +86,12 @@ TS source ──► parseShader ──► IR Module ──► passes ──► e
   backend draws them as points). It lowers every storage load to loads
   of words and keeps the invocation's own writes in a log, all on the
   IR: module variables (`Variable`), `NewStruct` / `NewArray`, `Bitcast`.
+  A buffer written inside functions other than the entry is deferred:
+  its module is a fragment kernel that puts the log out (the log pass),
+  `scatter()` the module that draws the log into the buffer.
+- **wgslLibraryToGlsl** (`runtime/wgslLibrary.ts`): WGSL functions (no
+  entry) as GLSL text, for hosts that splice a helper library into
+  shaders of both targets.
 - **emitters**: WGSL emits per-segment source maps (per-Expr
   granularity for assignments + expression statements). GLSL emits
   line-granular maps. Both produce a `bindings` summary
