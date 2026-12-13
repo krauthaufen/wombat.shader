@@ -633,7 +633,11 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
       if (v.kind === "StorageBuffer") {
         if (usedBuffers.has(v.name)) out.push({ ...v, layout: Twords, access: "read" });
       } else if (v.kind === "Sampler" && v.type.kind === "StorageTexture") {
-        if (usedTextures.has(v.name)) out.push({ ...v, type: { kind: "Sampler", target: "2D", sampled: sampledOf(v.type.format) as never, comparison: false } });
+        // (read as a texture; not `keep`: a kept value of sampler type is WGSL's own `sampler`, which GLSL drops)
+        if (usedTextures.has(v.name)) {
+          const { keep: _keep, ...plain } = v;
+          out.push({ ...plain, type: { kind: "Sampler", target: "2D", sampled: sampledOf(v.type.format) as never, comparison: false } });
+        }
       } else out.push(v);
     }
     const variable = (v: Var): ValueDef => ({ kind: "Variable", name: v.name, varType: v.type });

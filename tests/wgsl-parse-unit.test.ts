@@ -118,7 +118,7 @@ describe("parseWgsl: module-scope declarations", () => {
     expect(() => parseWgsl("struct S { @align(16) a: f32 } fn f(s: S) {}")).toThrow(/@align on a struct member is not supported/);
     expect(() => parseWgsl("struct S { @size(32) a: f32 } fn f(s: S) {}")).toThrow(/@size on a struct member is not supported/);
     expect(() => parseWgsl("fn f() -> f16 { return 1.0; }")).toThrow(/f16 is not supported/);
-    expect(() => parseWgsl("fn f() { var v = vec3<f32>(1.0); v.xy = vec2<f32>(0.0); }")).toThrow(/cannot be assigned to/);
+    expect(() => parseWgsl("fn f() { var v = vec3<f32>(1.0); v.xx = vec2<f32>(0.0); }")).toThrow(/named twice/);
     expect(() => parseWgsl(`
       fn f() { var i = 0; loop { if i > 3 { continue; } i++; continuing { i += 2; i *= 2; } } }`)).toThrow(/`continuing` block .* cannot be said in the IR/);
   });

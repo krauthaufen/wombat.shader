@@ -165,7 +165,8 @@ Refused with a message that names the construct:
   (`ptr<…>` parameters, `&x` / `*p` outside the atomics and
   `arrayLength`), `@align` / `@size`, `f16`, `atomicCompareExchangeWeak`,
   `loop`s whose `continuing` cannot be reshaped, assignment to a swizzle
-  of several components (not WGSL either);
+  that names a component twice (a swizzle of several different components
+  is taken: this library's own WGSL emitter writes it);
 - on the GLSL target: atomics, storage textures outside
   `computeAsPoints`, multisampled and array textures, one texture with
   two samplers, a depth texture both compared and read, `textureGather`,

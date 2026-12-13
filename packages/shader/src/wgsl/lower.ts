@@ -961,7 +961,8 @@ class Lowerer {
         }
         if (t.kind === "Vector") {
           const comps = this.swizzle(e.name, t, e.pos);
-          if (comps.length > 1) this.fail(`'.${e.name}' cannot be assigned to: WGSL assigns one component at a time`, e.pos);
+          // (several components at once: WGSL's swizzle assignment, which this library's own emitter writes)
+          if (new Set(comps).size !== comps.length) this.fail(`'.${e.name}' cannot be assigned to: a component is named twice`, e.pos);
           return { kind: "LSwizzle", target, comps, type: comps.length === 1 ? t.element : Vec(t.element, comps.length as Dim) };
         }
         return this.fail(`a value of type ${typeName(t)} has no members`, e.pos);
