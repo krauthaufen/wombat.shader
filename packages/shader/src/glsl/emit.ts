@@ -105,6 +105,25 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
   if (ctx.storage.size > 0) samplerTypes.add("usampler2D");
   for (const t of samplerTypes) w.line(`precision highp ${t};`);
   if (ctx.storage.size > 0) for (const l of STORAGE_LOADERS.trim().split("\n")) w.line(l);
+  // GLSL ES 3.00 has the 2x16 packing functions only: the 4x8 ones a shader calls are written out.
+  {
+    const used = new Set<string>();
+    const find = (n: unknown): void => {
+      if (Array.isArray(n)) { for (const c of n) find(c); return; }
+      if (n === null || typeof n !== "object") return;
+      const o = n as Record<string, unknown>;
+      if (o.kind === "CallIntrinsic") {
+        const g = (o.op as { emit?: { glsl?: string } } | undefined)?.emit?.glsl;
+        if (g !== undefined && PACK_4X8[g] !== undefined) used.add(g);
+      }
+      for (const k of Object.keys(o)) if (k !== "span" && k !== "op") find(o[k]);
+    };
+    for (const v of module.values) {
+      if (v.kind === "Function" || v.kind === "Constant" || v.kind === "Variable") find(v);
+      else if (v.kind === "Entry" && v.entry.name === entry.name) find(v.entry);
+    }
+    for (const name of [...used].sort()) w.line(PACK_4X8[name]!);
+  }
   w.blank();
 
   // Struct types referenced by anything we'll emit.
@@ -254,6 +273,13 @@ const STORAGE_LOADERS = `
 uint _wsb_u(highp usampler2D s, uint w) { return texelFetch(s, ivec2(int(w & WGL_MASK), int(w >> WGL_SHIFT)), 0).r; }
 uint _wsb_u4(highp usampler2D s, uint w) { uint t = w >> 2u; return texelFetch(s, ivec2(int(t & WGL_MASK), int(t >> WGL_SHIFT)), 0)[int(w & 3u)]; }
 `;
+
+const PACK_4X8: Record<string, string> = {
+  unpackUnorm4x8: "vec4 unpackUnorm4x8(uint v) { return vec4(float(v & 255u), float((v >> 8u) & 255u), float((v >> 16u) & 255u), float(v >> 24u)) / 255.0; }",
+  unpackSnorm4x8: "vec4 unpackSnorm4x8(uint v) { ivec4 b = ivec4(int(v << 24u) >> 24, int(v << 16u) >> 24, int(v << 8u) >> 24, int(v) >> 24); return clamp(vec4(b) / 127.0, -1.0, 1.0); }",
+  packUnorm4x8: "uint packUnorm4x8(vec4 v) { uvec4 b = uvec4(round(clamp(v, 0.0, 1.0) * 255.0)); return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u); }",
+  packSnorm4x8: "uint packSnorm4x8(vec4 v) { uvec4 b = uvec4(ivec4(round(clamp(v, -1.0, 1.0) * 127.0))) & 255u; return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u); }",
+};
 
 const roundUp = (n: number, a: number): number => Math.ceil(n / a) * a;
 
