@@ -287,6 +287,10 @@ class Lowerer {
       this.declByName.set(d.name, d);
       this.taken.add(irName(d.name));
     }
+    for (const d of this.decls) {
+      if (d.kind === "Struct") this.struct(d.name, d.pos);
+      else if (d.kind === "Alias") this.type(d.type);
+    }
     // resources first: their members' names are taken before any function picks names for its locals
     for (const d of this.decls) if (d.kind === "Var") this.global(d.name, d.pos);
     for (const d of this.decls) if (d.kind === "Const" || d.kind === "Override") this.global(d.name, d.pos);
@@ -565,9 +569,10 @@ class Lowerer {
     if (space === "uniform") {
       // One block a buffer, named like the variable; its members are the IR's uniforms.
       const decls: UniformDecl[] = [];
+      // (no `__` in the names: GLSL keeps such names for itself)
+      const base = name.replace(/_+$/, "");
       const add = (member: string, t: Type): Expr => {
-        // (no `__`: GLSL keeps such names for itself)
-        const u = member === name || member.startsWith(`${name}_`) ? member : `${name}_${member.replace(/^_+/, "")}`;
+        const u = member === name || member.startsWith(`${base}_`) ? member : `${base}_${member.replace(/^_+/, "")}`;
         if (this.taken.has(u) && u !== name) this.fail(`uniform member '${d.name}.${member}' needs the name '${u}', which the module already uses`, d.pos);
         this.taken.add(u);
         decls.push({ name: u, type: t, group: binding.group, slot: binding.slot, buffer: name, keep: true });
@@ -580,7 +585,7 @@ class Lowerer {
         for (const [wgsl, ir] of info.member) fields.set(wgsl, add(ir, type.fields.find((f) => f.name === ir)!.type));
         sym = { k: "fields", type, fields };
       } else {
-        sym = { k: "val", v: { e: add(`${name}_value`, type) } };
+        sym = { k: "val", v: { e: add(`${base}_value`, type) } };
       }
       this.uniforms.push({ kind: "Uniform", uniforms: decls });
       return sym;
@@ -956,6 +961,7 @@ class Lowerer {
         }
         if (t.kind === "Vector") {
           const comps = this.swizzle(e.name, t, e.pos);
+          if (comps.length > 1) this.fail(`'.${e.name}' cannot be assigned to: WGSL assigns one component at a time`, e.pos);
           return { kind: "LSwizzle", target, comps, type: comps.length === 1 ? t.element : Vec(t.element, comps.length as Dim) };
         }
         return this.fail(`a value of type ${typeName(t)} has no members`, e.pos);
@@ -1394,6 +1400,14 @@ class Lowerer {
     const name = e.callee.name;
     const pos = e.pos;
     const args = e.args.map((a) => this.expr(a));
+    // textureGather(component, t, s, …) of a colour texture: no form in GLSL ES 3.00, written out as it is
+    if (name === "textureGather" && args[0] !== undefined && (args[0].abs || args[0].e.type.kind === "Int")) {
+      const rest = args.slice(1).map((a, i) => this.conc(a.abs && i === 2 ? { ...a, float: true } : a, i === 2 ? Tf32 : Ti32));
+      const t1 = rest[0]?.type;
+      if (t1?.kind !== "Texture") return this.fail("textureGather: the second argument is a texture", pos);
+      const el = t1.sampled.kind === "Float" ? Tf32 : t1.sampled.signed ? Ti32 : Tu32;
+      return { e: { kind: "CallIntrinsic", op: this.intrinsic(name, pos), args: [this.conc(args[0], Ti32), ...rest], type: Vec(el, 4) } };
+    }
     const tex = this.conc(args[0] ?? this.fail(`${name} needs a texture`, pos));
     const t = tex.type;
     if (t.kind !== "Texture" && t.kind !== "StorageTexture") return this.fail(`${name}: the first argument is a texture`, pos);

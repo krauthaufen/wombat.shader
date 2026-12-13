@@ -5,7 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { parseWgsl } from "@aardworx/wombat.shader/wgsl";
 import { compileModule } from "@aardworx/wombat.shader";
-import { getDevice, validateWgsl, formatFailure } from "./_wgsl-validator.js";
+import { validateWgsl, formatFailure } from "./_wgsl-validator.js";
+import { runCompute, worst } from "./_wgsl-run.js";
 
 const SOURCE = /* wgsl */ `
 struct U {
@@ -101,51 +102,21 @@ fn main() {
 
 const f32s = (n: number, f: (i: number) => number): Float32Array => Float32Array.from({ length: n }, (_, i) => f(i));
 
-/** Runs `main` of `code` over the same buffers and returns what it wrote. */
-async function run(code: string): Promise<{ o: Float32Array; mo: Float32Array }> {
-  const dev = await getDevice();
-  dev.pushErrorScope("validation");
-  const module = dev.createShaderModule({ code });
-  // U: m at 0 (64), n at 64 (3 columns of 8), k at 96 (2 columns of 16), v at 128; size 144
-  const ub = new Float32Array(36);
-  ub.set(f32s(16, (i) => ((i * 7) % 11) - 4 + (i % 3) * 0.25), 0);
-  ub.set([1.5, -2, 0.5, 3, 4, -1], 16);
-  ub.set([2, -1, 0.5, 0, 3, 1.5, -2, 0], 24);
-  ub.set([1, -2, 3, 0.5], 32);
-  // two mat3x3 (3 columns of vec3 padded to 16 bytes)
-  const sb = f32s(24, (i) => (i % 4 === 3 ? 0 : ((i * 5) % 7) - 3 + (i % 2) * 0.5));
-  const mk = (data: Float32Array | number, usage: number): GPUBuffer => {
-    const size = typeof data === "number" ? data : data.byteLength;
-    const b = dev.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-    if (typeof data !== "number") dev.queue.writeBuffer(b, 0, data);
-    return b;
-  };
-  const buffers = [mk(ub, GPUBufferUsage.UNIFORM), mk(sb, GPUBufferUsage.STORAGE), mk(4 * 512, GPUBufferUsage.STORAGE), mk(4 * 32, GPUBufferUsage.STORAGE)];
-  const types: GPUBufferBindingType[] = ["uniform", "read-only-storage", "storage", "storage"];
-  const layout = dev.createBindGroupLayout({ entries: types.map((type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })) });
-  const pipeline = dev.createComputePipeline({ layout: dev.createPipelineLayout({ bindGroupLayouts: [layout] }), compute: { module, entryPoint: "main" } });
-  const group = dev.createBindGroup({ layout, entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })) });
-  const enc = dev.createCommandEncoder();
-  const pass = enc.beginComputePass();
-  pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.dispatchWorkgroups(1); pass.end();
-  const read = [2, 3].map((k) => {
-    const r = dev.createBuffer({ size: buffers[k]!.size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    enc.copyBufferToBuffer(buffers[k]!, 0, r, 0, r.size);
-    return r;
-  });
-  dev.queue.submit([enc.finish()]);
-  const out: Float32Array[] = [];
-  for (const r of read) { await r.mapAsync(GPUMapMode.READ); out.push(new Float32Array(r.getMappedRange().slice(0))); r.unmap(); }
-  const err = await dev.popErrorScope();
-  if (err) throw new Error(err.message);
-  return { o: out[0]!, mo: out[1]! };
-}
+// U: m at 0 (64 bytes), n at 64 (3 columns of 8), k at 96 (2 columns of 16), v at 128
+const UNIFORM = new Float32Array(36);
+UNIFORM.set(f32s(16, (i) => ((i * 7) % 11) - 4 + (i % 3) * 0.25), 0);
+UNIFORM.set([1.5, -2, 0.5, 3, 4, -1], 16);
+UNIFORM.set([2, -1, 0.5, 0, 3, 1.5, -2, 0], 24);
+UNIFORM.set([1, -2, 3, 0.5], 32);
+// two mat3x3 (3 columns of vec3, each padded to 16 bytes)
+const STORAGE = f32s(24, (i) => (i % 4 === 3 ? 0 : ((i * 5) % 7) - 3 + (i % 2) * 0.5));
 
-function close(a: Float32Array, b: Float32Array): number {
-  let worst = 0;
-  for (let i = 0; i < a.length; i++) worst = Math.max(worst, Math.abs(a[i]! - b[i]!) / Math.max(1, Math.abs(a[i]!)));
-  return worst;
+/** Runs `main` of `code` over the same buffers and returns what it wrote. */
+async function run(code: string): Promise<{ o: Uint32Array; mo: Uint32Array }> {
+  const [o, mo] = await runCompute(code, { uniform: UNIFORM, storage: STORAGE, out: [4 * 512, 4 * 32] });
+  return { o, mo };
 }
+const close = worst;
 
 describe("parseWgsl: matrices", () => {
   it("the source and what it compiles to compute the same numbers (Dawn)", async () => {

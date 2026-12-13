@@ -27,6 +27,7 @@ const EXTRA: Record<string, IntrinsicRef> = {
   textureNumLevels: extra("textureNumLevels", "", { samplerBinding: true }),
   textureNumLayers: extra("textureNumLayers", "", { samplerBinding: true }),
   textureNumSamples: extra("textureNumSamples", "", { samplerBinding: true }),
+  textureGather: extra("textureGather", "", { samplerBinding: true }),
   textureSampleBias: extra("textureSampleBias", "texture", { samplerBinding: true }),
   textureSampleCompareLevel: extra("textureSampleCompareLevel", "", { samplerBinding: true }),
   // The WGSL emitter writes the `&` in front of the buffer.

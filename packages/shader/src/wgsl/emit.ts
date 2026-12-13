@@ -1038,8 +1038,11 @@ export function expr(e: Expr): string {
       // explicitly when it isn't already u32.
       const op = BIN_OP[e.kind] ?? "<<";
       const rhsType = e.rhs.type;
-      const rhsIsU32 = rhsType.kind === "Int" && !rhsType.signed;
-      const rhs = rhsIsU32 ? expr(e.rhs) : `u32(${expr(e.rhs)})`;
+      // (a vector is shifted by a vector of u32)
+      const rhsScalar = rhsType.kind === "Vector" ? rhsType.element : rhsType;
+      const rhsIsU32 = rhsScalar.kind === "Int" && !rhsScalar.signed;
+      const rhs = rhsIsU32 ? expr(e.rhs)
+        : rhsType.kind === "Vector" ? `vec${rhsType.dim}<u32>(${expr(e.rhs)})` : `u32(${expr(e.rhs)})`;
       return `(${expr(e.lhs)} ${op} ${rhs})`;
     }
     case "Transpose":

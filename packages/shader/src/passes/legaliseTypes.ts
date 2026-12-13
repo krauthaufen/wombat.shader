@@ -248,7 +248,8 @@ function combineGlslSamplers(module: Module): Module {
     if (v.type.kind === "Texture") textures.set(v.name, v.type);
     else if (v.type.kind === "Sampler" && v.keep === true) samplers.add(v.name);
   }
-  if (textures.size === 0 && samplers.size === 0) return module;
+  const storage = module.values.some((v) => v.kind === "Sampler" && v.type.kind === "StorageTexture" && v.keep === true);
+  if (textures.size === 0 && samplers.size === 0 && !storage) return module;
 
   const Tint: Type = { kind: "Int", signed: true, width: 32 };
   const Tfloat: Type = { kind: "Float", width: 32 };
@@ -267,7 +268,9 @@ function combineGlslSamplers(module: Module): Module {
   /** Depth textures: compared (a shadow sampler) or read (a plain one)? */
   const compared = new Map<string, boolean>();
 
+  const read = new Set<string>();
   const rewrite = (e: Expr): Expr => {
+    if (e.kind === "ReadInput") read.add(e.name);
     if (e.kind !== "CallIntrinsic" || !e.op.samplerBinding) return e;
     const tex = e.args[0];
     if (!tex || tex.type.kind !== "Texture" || tex.kind !== "ReadInput") return e;
@@ -331,6 +334,8 @@ function combineGlslSamplers(module: Module): Module {
   const values: ValueDef[] = [];
   for (const v of bodies) {
     if (v.kind === "Sampler" && samplers.has(v.name)) continue;
+    // A kept storage texture nothing here uses (another entry's) has no place in GLSL, and no type.
+    if (v.kind === "Sampler" && v.type.kind === "StorageTexture" && v.keep === true && !read.has(v.name)) continue;
     // a depth texture nothing compares is an ordinary one to GLSL
     if (v.kind === "Sampler" && v.type.kind === "Texture" && v.type.comparison && compared.get(v.name) !== true) {
       const { comparison: _c, ...plain } = v.type;

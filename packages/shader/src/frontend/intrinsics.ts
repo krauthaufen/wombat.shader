@@ -55,6 +55,7 @@ const SAMPLER_BIND = (name: string): IntrinsicRef => ({
         // which is the only way to sample inside non-uniform control flow (a
         // ray-march loop), where implicit derivatives are illegal.
         : name === "textureLod" ? "textureSampleLevel"
+        : name === "textureGrad" ? "textureSampleGrad"
         : name,
   },
   returnTypeOf: vec4Result,
