@@ -76,6 +76,7 @@ export function emitGlsl(module: Module, entryName?: string): EmitResult {
     outLocal: undefined,
     inputVarName: undefined,
     storage: new Map(),
+    stage: entry.stage,
     builtinInputs: builtinMap(entry, "in"),
     builtinOutputs: builtinMap(entry, "out"),
     bindings: {
@@ -209,6 +210,7 @@ interface Ctx {
   storage: Map<string, Type>;
   /** Entry parameters decorated `@builtin`: their name → the GLSL built-in read in its place. */
   builtinInputs: Map<string, string>;
+  stage: EntryDef["stage"];
   /** Entry outputs decorated `@builtin`: their name → the GLSL built-in written in its place. */
   builtinOutputs: Map<string, string>;
 }
@@ -503,7 +505,14 @@ function emitEntryIO(ctx: Ctx, e: EntryDef): void {
     const interp = interpolation(p);
     const layout = allowOutputLocation ? `layout(location = ${loc}) ` : "";
     const prefix = (interp ? interp + " " : "") + `${layout}out`;
-    ctx.out.line(`${prefix} ${typeStr(p.type)} ${p.name};`);
+    // A fragment output named like an input (`Colors` in, `Colors` out) is one name twice in GLSL:
+    // the output gets its own (an output is found by its location, an input by its name).
+    let name = p.name;
+    if (e.stage === "fragment" && e.inputs.some((i) => !isBuiltin(i) && i.name === p.name)) {
+      name = `_out_${p.name}`;
+      ctx.builtinOutputs.set(p.name, name);
+    }
+    ctx.out.line(`${prefix} ${typeStr(p.type)} ${name};`);
     ctx.bindings.outputs.push({ name: p.name, location: loc, type: p.type });
   }
   if (e.inputs.length > 0 || e.outputs.length > 0) ctx.out.blank();
@@ -772,7 +781,11 @@ export function expr(e: Expr): string {
       // the module-level `in X;` global, so a bare `X` is correct.
       const base = (e.scope === "Input" && currentCtx?.inputVarName)
         ? `${currentCtx.inputVarName}.${member(e.name)}`
-        : (e.scope !== "Uniform" ? currentCtx?.builtinInputs.get(e.name) : undefined) ?? e.name;
+        : (e.scope === "Output" ? currentCtx?.builtinOutputs.get(e.name)
+          : e.scope !== "Uniform" ? currentCtx?.builtinInputs.get(e.name) : undefined)
+          // a built-in read by its semantic, with no entry parameter that declares it
+          ?? (e.scope === "Builtin" && currentCtx !== undefined ? glslBuiltin(currentCtx.stage, "in", e.name) : undefined)
+          ?? e.name;
       return e.index !== undefined ? `${base}[${expr(e.index)}]` : base;
     }
     case "Call":
