@@ -16,7 +16,7 @@ Object.assign(globalThis, globals);
 const _navigator = { gpu: create([]) };
 
 let devicePromise: Promise<GPUDevice> | null = null;
-function getDevice(): Promise<GPUDevice> {
+export function getDevice(): Promise<GPUDevice> {
   if (!devicePromise) {
     devicePromise = (async () => {
       // A machine without a GPU (CI) has a software adapter at best, which Dawn hands out only when asked for one.

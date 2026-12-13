@@ -67,7 +67,25 @@ export function cseStmt(s: Stmt): Stmt {
   // calls within (via `liftBlock`) share the same counter so nested
   // Sequentials don't collide.
   cseCounter = 0;
+  // A body may already have locals named like the temps (a module that
+  // was compiled, written out and read back): those names are skipped.
+  declared = new Set();
+  const collect = (n: unknown): void => {
+    if (Array.isArray(n)) { for (const c of n) collect(c); return; }
+    if (n === null || typeof n !== "object") return;
+    const o = n as { kind?: unknown; var?: { name?: unknown } };
+    if (o.kind === "Declare" && typeof o.var?.name === "string" && o.var.name.startsWith("_cse")) declared.add(o.var.name);
+    for (const k of Object.keys(o)) if (k !== "span" && k !== "type") collect((o as Record<string, unknown>)[k]);
+  };
+  collect(s);
   return cseStmtInner(s);
+}
+
+let declared = new Set<string>();
+function freshName(): string {
+  let name = `_cse${cseCounter++}`;
+  while (declared.has(name)) name = `_cse${cseCounter++}`;
+  return name;
 }
 
 function cseStmtInner(s: Stmt): Stmt {
@@ -113,7 +131,7 @@ function liftBlock(body: readonly Stmt[]): readonly Stmt[] {
   for (const c of candidates) {
     const k = hash(c.expr);
     const tmp: Var = {
-      name: `_cse${cseCounter++}`,
+      name: freshName(),
       type: c.expr.type,
       mutable: false,
     };

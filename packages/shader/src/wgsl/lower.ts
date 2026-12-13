@@ -188,7 +188,7 @@ type Sym =
   | { readonly k: "var"; readonly var: Var; readonly global: boolean }
   /** A struct that exists only as its members (WGSL name → value, in the struct's order): a uniform buffer, a struct of entry inputs. */
   | { readonly k: "fields"; readonly type: StructT; readonly fields: ReadonlyMap<string, Expr> }
-  | { readonly k: "storage"; readonly name: string; readonly layout: Type; readonly access: "read" | "read_write" }
+  | { readonly k: "storage"; readonly name: string; readonly layout: Type; readonly access: "read" | "read_write"; readonly var: Var }
   /** The local an entry builds its result in, when it only ever assigns whole members (see lowerEntry). */
   | { readonly k: "out" };
 
@@ -464,11 +464,16 @@ class Lowerer {
     return this.global(name, pos);
   }
 
-  private scoped<T>(body: () => T): T {
+  /**
+   * A scope of names. `bare` is a block that stands on its own (`{ … }`):
+   * the IR has no statement for it and the emitters write its statements
+   * into the enclosing block, so its locals keep their names taken there.
+   */
+  private scoped<T>(body: () => T, bare = false): T {
     const f = this.fn!;
     f.scopes.push(new Map());
-    f.visible.push(new Set());
-    try { return body(); } finally { f.scopes.pop(); f.visible.pop(); }
+    if (!bare) f.visible.push(new Set());
+    try { return body(); } finally { f.scopes.pop(); if (!bare) f.visible.pop(); }
   }
 
   /**
@@ -561,7 +566,8 @@ class Lowerer {
       // One block a buffer, named like the variable; its members are the IR's uniforms.
       const decls: UniformDecl[] = [];
       const add = (member: string, t: Type): Expr => {
-        const u = member === name || member.startsWith(`${name}_`) ? member : `${name}_${member}`;
+        // (no `__`: GLSL keeps such names for itself)
+        const u = member === name || member.startsWith(`${name}_`) ? member : `${name}_${member.replace(/^_+/, "")}`;
         if (this.taken.has(u) && u !== name) this.fail(`uniform member '${d.name}.${member}' needs the name '${u}', which the module already uses`, d.pos);
         this.taken.add(u);
         decls.push({ name: u, type: t, group: binding.group, slot: binding.slot, buffer: name, keep: true });
@@ -583,7 +589,8 @@ class Lowerer {
       const access = d.template[1] ?? "read";
       if (access !== "read" && access !== "read_write") this.fail(`unknown access mode '${access}'`, d.pos);
       this.buffers.push({ kind: "StorageBuffer", binding, name, layout: type, access: access as "read" | "read_write", keep: true, fixedAccess: true });
-      return { k: "storage", name, layout: type, access: access as "read" | "read_write" };
+      // (one Var a buffer: passes tell variables apart by identity)
+      return { k: "storage", name, layout: type, access: access as "read" | "read_write", var: { name, type, mutable: true } };
     }
     if (space !== undefined) return this.fail(`var<${space}> is not supported`, d.pos);
     if (type.kind !== "Texture" && type.kind !== "StorageTexture" && type.kind !== "Sampler") {
@@ -687,7 +694,11 @@ class Lowerer {
     }
 
     // A vertex output named like a vertex input would be one GLSL global twice.
-    const outName = (name: string): string => stage === "vertex" && inputNames.has(irName(name)) ? `v_${irName(name)}` : irName(name);
+    const outName = (name: string): string => {
+      // (gl_Position / gl_FragDepth are the IR's own names for those outputs)
+      const ir = name === "gl_Position" || name === "gl_FragDepth" ? name : irName(name);
+      return stage === "vertex" && inputNames.has(ir) ? `v_${ir}` : ir;
+    };
     const output = (name: string, type: Type, attrs: readonly Attr[], pos: number): OutputInfo => {
       const dec = this.decorations(attrs, `entry output '${name}'`, pos);
       const ir = outName(name);
@@ -845,7 +856,7 @@ class Lowerer {
       case "Break": return { kind: "Break" };
       case "Continue": return { kind: "Continue" };
       case "Discard": f.pure = false; return { kind: "Discard" };
-      case "Block": return this.block(s.body);
+      case "Block": return this.scoped(() => ({ kind: "Sequential", body: s.body.map((x) => this.stmt(x)) }), true);
       case "Call": {
         const name = s.call.callee.name;
         if (name === "workgroupBarrier" || name === "storageBarrier") {
@@ -929,7 +940,7 @@ class Lowerer {
         }
         if (sym.k === "storage") {
           this.fn!.pure = false;
-          return { kind: "LVar", var: { name: sym.name, type: sym.layout, mutable: true }, type: sym.layout };
+          return { kind: "LVar", var: sym.var, type: sym.layout };
         }
         return this.fail(`'${e.name}' cannot be assigned to`, e.pos);
       }
@@ -1091,6 +1102,10 @@ class Lowerer {
       if (e.op === "!") return this.fail("'!' needs a bool", e.pos);
       const f = e.op === "-" ? (x: number): number => -x : (x: number): number => ~x;
       return { abs: true, float: v.float, v: typeof v.v === "number" ? f(v.v) : v.v.map(f) };
+    }
+    // a negative number is one literal (and is what the emitters write for one)
+    if (e.op === "-" && v.e.kind === "Const" && (v.e.type.kind === "Float" || (v.e.type.kind === "Int" && v.e.type.signed)) && v.e.value.kind !== "Bool" && v.e.value.kind !== "Null") {
+      return { e: lit(v.e.type, -v.e.value.value) };
     }
     const kind = e.op === "-" ? "Neg" : e.op === "!" ? "Not" : "BitNot";
     return { e: { kind, value: v.e, type: v.e.type } };

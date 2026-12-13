@@ -570,7 +570,20 @@ export function computeAsPoints(module: Module, opts: ComputePointsOptions): Com
     visit([body, others], (n) => {
       if (n.kind === "LVar" && buffers.has(n.var.name)) throw new Error(`${name}: this use of storage buffer "${n.var.name}" cannot be drawn`);
     });
-    return { body, others, site: k >= 0 ? sites[k]! : undefined, usedBuffers, usedTextures, usedBuiltins };
+    // The size of a storage texture: of the one drawn into, the size the host
+    // gives; of another, that of the texture it is read as.
+    const site = k >= 0 ? sites[k]! : undefined;
+    const sized = (n: Node): Node => rewrite(n, { pre: () => undefined, post: (c) => {
+      const a0 = c.kind === "CallIntrinsic" && c.op.name === "textureDimensions" ? c.args[0] : undefined;
+      if (a0?.type?.kind !== "StorageTexture") return c;
+      if (site?.kind === "texture" && site.target === a0.name) {
+        return { kind: "VecSwizzle", value: { kind: "ReadInput", scope: "Uniform", name: COMPUTE_POINTS.target, type: Tv4u }, comps: ["x", "y"], type: c.type };
+      }
+      usedTextures.add(a0.name);
+      const type: Type = { kind: "Sampler", target: "2D", sampled: sampledOf(a0.type.format) as never, comparison: false };
+      return { kind: "Convert", value: { kind: "CallIntrinsic", op: lookupIntrinsic("textureSize")!, args: [{ ...a0, type }], type: Tv2i }, type: c.type };
+    } });
+    return { body: sized(body) as Stmt, others: others.map((v) => sized(v) as ValueDef), site, usedBuffers, usedTextures, usedBuiltins };
   };
   const conv2i = (e: Expr): Expr => e.type.kind === "Vector" && isInt(e.type.element, true) ? e : { kind: "Convert", value: e, type: Tv2i };
   lower(-1);
