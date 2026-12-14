@@ -89,6 +89,10 @@ TS source ──► parseShader ──► IR Module ──► passes ──► e
   A buffer written inside functions other than the entry is deferred:
   its module is a fragment kernel that puts the log out (the log pass),
   `scatter()` the module that draws the log into the buffer.
+- **splitFragmentStores** (`passes/fragmentStores.ts`): a fragment stage
+  that stores to storage textures at its own pixel, as a module without
+  the stores plus one a texture that puts out the stored value (a host
+  without fragment stores draws each onto its texture).
 - **wgslLibraryToGlsl** (`runtime/wgslLibrary.ts`): WGSL functions (no
   entry) as GLSL text, for hosts that splice a helper library into
   shaders of both targets.
