@@ -387,7 +387,16 @@ function storagePlace(e: Expr): { name: string; off: string; type: Type } | unde
 // stage composition then makes it a FIELD of its state struct, which GLSL
 // refuses. Fields and members are emitted under a name that is free.
 function member(name: string): string {
-  return name.startsWith("gl_") ? `_${name}` : name;
+  return name.startsWith("gl_") ? `_${name}` : ident(name);
+}
+
+/**
+ * A variable's, parameter's, function's or member's name in GLSL: a word GLSL keeps for itself gets a `_`, and
+ * two underscores in a row (kept for GLSL's future words, `arg0__79` of an inlined call) get a `0` between them.
+ */
+function ident(name: string): string {
+  if (name.includes("__")) name = name.replace(/__/g, "_0_");
+  return GLSL_RESERVED.has(name) ? `${name}_` : name;
 }
 
 /** The GLSL built-in a `@builtin` entry parameter is, by stage and direction. */
@@ -542,7 +551,14 @@ function emitEntryIO(ctx: Ctx, e: EntryDef): void {
     const interp = interpolation(p);
     const layout = allowInputLocation ? `layout(location = ${loc}) ` : "";
     const prefix = (interp ? interp + " " : "") + `${layout}in`;
-    ctx.out.line(`${prefix} ${typeStr(p.type)} ${p.name};`);
+    // A vertex input named like an output (`Colors` in, `Colors` out) is one name twice in GLSL: the input gets its
+    // own (an attribute is found by its location, an interpolant by its name).
+    let name = p.name;
+    if (e.stage === "vertex" && e.outputs.some((o) => !isBuiltin(o) && o.name === p.name)) {
+      name = `_in_${p.name}`;
+      ctx.builtinInputs.set(p.name, name);
+    }
+    ctx.out.line(`${prefix} ${typeStr(p.type)} ${name};`);
     ctx.bindings.inputs.push({ name: p.name, location: loc, type: p.type });
   }
   nextLoc = 0;
@@ -593,9 +609,9 @@ function emitFunction(
   attributes: readonly import("../ir/index.js").FnAttr[] | undefined,
 ): void {
   const params = sig.parameters
-    .map((p) => `${p.modifier === "inout" ? "inout " : ""}${typeStr(p.type)} ${p.name}`)
+    .map((p) => `${p.modifier === "inout" ? "inout " : ""}${typeStr(p.type)} ${ident(p.name)}`)
     .join(", ");
-  ctx.out.line(`${typeStr(sig.returnType)} ${sig.name}(${params}) {`);
+  ctx.out.line(`${typeStr(sig.returnType)} ${ident(sig.name)}(${params}) {`);
   ctx.out.inc();
 
   const isMergedHelper = attributes?.includes("merged_state_helper") ?? false;
@@ -673,7 +689,7 @@ function emitStmt(ctx: Ctx, s: Stmt): void {
       return;
     case "Declare": {
       const init = s.init ? ` = ${rexpr(s.init)}` : "";
-      ctx.out.line(`${typeStr(s.var.type)} ${s.var.name}${init};`);
+      ctx.out.line(`${typeStr(s.var.type)} ${ident(s.var.name)}${init};`);
       return;
     }
     case "Write":
@@ -762,7 +778,7 @@ function forStmtText(s: Stmt): string {
       return ";";
     case "Declare": {
       const init = s.init ? ` = ${rexpr(s.init)}` : "";
-      return `${typeStr(s.var.type)} ${s.var.name}${init};`;
+      return `${typeStr(s.var.type)} ${ident(s.var.name)}${init};`;
     }
     case "Expression":
       return `${expr(s.value)};`;
@@ -836,7 +852,7 @@ export function expr(e: Expr): string {
       return e.index !== undefined ? `${base}[${expr(e.index)}]` : base;
     }
     case "Call":
-      return `${e.fn.signature.name}(${e.args.map(expr).join(", ")})`;
+      return `${ident(e.fn.signature.name)}(${e.args.map(expr).join(", ")})`;
     case "CallIntrinsic":
       if (e.op.atomic) {
         throw new Error(
@@ -858,7 +874,8 @@ export function expr(e: Expr): string {
       if (e.op.emit.glsl === "") {
         throw new Error(`emitGlsl: "${e.op.name}" has no GLSL ES 3.00 form. Use the WGSL/WebGPU target.`);
       }
-      return `${e.op.emit.glsl}(${e.args.map(expr).join(", ")})`;
+      // (GLSL's two-argument atan is WGSL's atan2, whatever name the producer of the IR gave it)
+      return `${e.op.emit.glsl === "atan2" ? "atan" : e.op.emit.glsl}(${e.args.map(expr).join(", ")})`;
     case "Conditional":
       return `((${expr(e.cond)}) ? (${expr(e.ifTrue)}) : (${expr(e.ifFalse)}))`;
     case "Neg":
@@ -1028,7 +1045,7 @@ function rexpr(r: RExpr): string {
 }
 
 function varRef(v: Var): string {
-  return v.name;
+  return ident(v.name);
 }
 
 function literal(l: Literal): string {
@@ -1048,9 +1065,10 @@ function formatFloat(n: number): string {
   if (!Number.isFinite(n)) {
     return n === Infinity ? "(1.0/0.0)" : n === -Infinity ? "(-1.0/0.0)" : "(0.0/0.0)";
   }
-  // Always include a decimal point so GLSL parses as float.
-  if (Number.isInteger(n)) return `${n}.0`;
-  return `${n}`;
+  // Always a decimal point or an exponent, so GLSL parses it as a float
+  // (large integral values print in exponent form, `3e+38`, which takes no `.0`).
+  const s = `${n}`;
+  return /[.eE]/.test(s) ? s : `${s}.0`;
 }
 
 // ─────────────────────────────────────────────────────────────────────

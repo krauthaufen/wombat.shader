@@ -89,3 +89,5 @@ export {
 export type { RenameMapping } from "./rename.js";
 export { computeAsPoints, COMPUTE_POINTS, deferredLayout } from "./computeAsPoints.js";
 export type { ComputePoints, ComputePointSite, ComputePointsOptions, DeferredTarget } from "./computeAsPoints.js";
+export { splitFragmentStores } from "./fragmentStores.js";
+export type { FragmentStore, FragmentStoreSplit } from "./fragmentStores.js";

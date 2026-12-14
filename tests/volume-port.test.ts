@@ -5,6 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { Tbool, Tf32, Ti32, Vec, type Expr, type Module, type Stmt, type Type, type Var } from "@aardworx/wombat.shader/ir";
 import { cse, inlinePass, legaliseTypes } from "@aardworx/wombat.shader/passes";
+import { emitGlsl } from "@aardworx/wombat.shader/glsl";
 import { emitWgsl } from "@aardworx/wombat.shader/wgsl";
 import { compileModule } from "@aardworx/wombat.shader";
 
@@ -86,6 +87,12 @@ describe("wgsl emission", () => {
     expect(src).toMatch(/struct Cell \{\s+lo: vec4<f32>,\s+faces: array<vec4<f32>, 6>,/);
     expect(src).toContain("const TABLE: array<vec3<f32>, 2> = array<vec3<f32>, 2>(");
     expect(src).toContain("1e+30f");
+  });
+
+  it("GLSL: a float in exponent form takes no .0", () => {
+    const src = emitGlsl(m).source;
+    expect(src).toContain("1e+30");
+    expect(src).not.toContain("1e+30.0");
   });
 
   it("declares a binding shared by composed stages once", () => {
